@@ -632,6 +632,51 @@ test("throttled 2xx quota commit flushes to KV on the next successful write", as
   }
 });
 
+test("throttled 2xx quota commit persists across fresh worker instance via overflow slot key", async () => {
+  let currentNow = Date.parse("2026-12-27T10:00:00.000Z");
+  const nowMock = mock.method(Date, "now", () => currentNow);
+  const strictKv = throttledKv(() => currentNow);
+  const restartUser = { id: "restart-user", username: "restart", host: null, isBot: false };
+
+  try {
+    const rateKey = dailyRateKey(restartUser.id, currentNow);
+    strictKv._data.set(rateKey, "8");
+    const env = {
+      ...baseEnv,
+      ALLOW_MUTUAL_FOLLOWS: "true",
+      MISSKEY_TOKEN: "ms-token",
+      RATE_LIMIT: strictKv,
+    };
+
+    const first = await post(notePayload({ user: restartUser, id: "restart-1" }), env);
+    assert.equal(first.status, 200);
+    assert.equal(strictKv._data.get(rateKey), "9");
+
+    currentNow += 50;
+    const second = await post(notePayload({ user: restartUser, id: "restart-2" }), env);
+    assert.equal(second.status, 200);
+    assert.equal(strictKv._data.get(rateKey), "9");
+    assert.equal(strictKv._data.get(`rate-slot:${rateKey}:10`), "1");
+
+    const freshWorker = (await import("../src/worker.js?fresh-instance-test")).default;
+    currentNow += 1050;
+    const third = await freshWorker.fetch(
+      new Request("https://relay.example.com/", {
+        method: "POST",
+        headers: { "X-Misskey-Hook-Secret": "hook-secret", "Content-Type": "application/json" },
+        body: notePayload({ user: restartUser, id: "restart-3" }),
+      }),
+      env,
+      { waitUntil() {} },
+    );
+    assert.equal(third.status, 200);
+    assert.deepEqual(await third.json(), { ok: true, ignored: true, reason: "rate-limited" });
+    assert.equal(calls.filter((c) => c.url === env.GROKBOT_WEBHOOK_URL).length, 2);
+  } finally {
+    nowMock.mock.restore();
+  }
+});
+
 test("in-flight 502 crossing JST midnight leaves next day quota untouched", async () => {
   let currentNow = Date.parse("2026-12-27T14:59:59.900Z");
   const afterMidnight = Date.parse("2026-12-27T15:00:00.200Z");

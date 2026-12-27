@@ -6,6 +6,7 @@ const NOTE_HOOK_TYPES = new Set(["mention", "reply", "quote"]);
 const MAX_HOOK_BODY_BYTES = 64 * 1024;
 const DAILY_LIMIT = 10;
 const RATE_PREFIX = "daily-rate:";
+const RATE_SLOT_PREFIX = "rate-slot:";
 const SEEN_NOTE_PREFIX = "seen-note:";
 const SEEN_NOTE_TTL_SECONDS = 300;
 const UA = "komugi-misskey-relay/1.0";
@@ -300,6 +301,14 @@ function parseKvCount(raw) {
   return Number.isFinite(n) ? n : 0;
 }
 
+async function readCommittedCount(storage, key) {
+  let count = parseKvCount(await storage.get(key));
+  while (count < DAILY_LIMIT && Boolean(await storage.get(`${RATE_SLOT_PREFIX}${key}:${count + 1}`))) {
+    count += 1;
+  }
+  return count;
+}
+
 function pruneStalePending(now) {
   if (pendingDailyCommits.size === 0) return;
   const cutoff = `${RATE_PREFIX}${JST_DAY.format(now - 86_400_000)}:`;
@@ -309,10 +318,12 @@ function pruneStalePending(now) {
 }
 
 export async function hasDailySlot(storage, userId, now = Date.now()) {
+  pruneStalePending(now);
   const key = dailyRateKey(userId, now);
   try {
+    const committed = await readCommittedCount(storage, key);
     return (
-      parseKvCount(await storage.get(key)) +
+      committed +
         (pendingDailyCommits.get(key) ?? 0) +
         (inFlightDailySlots.get(key) ?? 0) <
       DAILY_LIMIT
@@ -328,7 +339,7 @@ export async function takeDailySlot(storage, userId, now = Date.now()) {
   const key = dailyRateKey(userId, now);
   return withKeyLock(dailyRateLocks, key, async () => {
     try {
-      const committed = parseKvCount(await storage.get(key));
+      const committed = await readCommittedCount(storage, key);
       const pending = pendingDailyCommits.get(key) ?? 0;
       if (committed + pending + (inFlightDailySlots.get(key) ?? 0) >= DAILY_LIMIT) return false;
       await storage.put(key, String(committed + pending + 1), { expirationTtl: 86_400 });
@@ -346,7 +357,7 @@ async function reserveDailySlot(storage, userId, now = Date.now()) {
   const key = dailyRateKey(userId, now);
   return withKeyLock(dailyRateLocks, key, async () => {
     try {
-      const committed = parseKvCount(await storage.get(key));
+      const committed = await readCommittedCount(storage, key);
       const pending = pendingDailyCommits.get(key) ?? 0;
       const reserved = inFlightDailySlots.get(key) ?? 0;
       if (committed + pending + reserved >= DAILY_LIMIT) return null;
@@ -360,13 +371,20 @@ async function reserveDailySlot(storage, userId, now = Date.now()) {
           await withKeyLock(dailyRateLocks, key, async () => {
             try {
               if (commit === true) {
-                const unpersisted = (pendingDailyCommits.get(key) ?? 0) + 1;
+                const priorPending = pendingDailyCommits.get(key) ?? 0;
                 try {
-                  const current = parseKvCount(await storage.get(key));
-                  await storage.put(key, String(current + unpersisted), { expirationTtl: 86_400 });
-                  pendingDailyCommits.delete(key);
+                  const current = await readCommittedCount(storage, key);
+                  const target = current + priorPending + 1;
+                  try {
+                    await storage.put(key, String(target), { expirationTtl: 86_400 });
+                    pendingDailyCommits.delete(key);
+                  } catch (e) {
+                    console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
+                    await storage.put(`${RATE_SLOT_PREFIX}${key}:${target}`, "1", { expirationTtl: 86_400 });
+                    if (priorPending === 0) pendingDailyCommits.delete(key);
+                  }
                 } catch (e) {
-                  pendingDailyCommits.set(key, unpersisted);
+                  pendingDailyCommits.set(key, priorPending + 1);
                   console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
                 }
               }
