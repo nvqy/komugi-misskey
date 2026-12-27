@@ -967,14 +967,268 @@ test("same-second 429 write collision on note-claim deduplicates across separate
     ]);
     assert.equal(resA.status, 200);
     assert.equal(resB.status, 200);
-    assert.deepEqual(await resA.json(), { ok: true, forwarded: true, upstreamStatus: 200 });
-    assert.deepEqual(await resB.json(), { ok: true, ignored: true, reason: "duplicate-note" });
+    const bodies = [await resA.json(), await resB.json()];
+    assert.equal(bodies.filter((b) => b.forwarded === true && b.upstreamStatus === 200).length, 1);
+    assert.equal(bodies.filter((b) => b.ignored === true && b.reason === "duplicate-note").length, 1);
     assert.equal(calls.filter((c) => c.url === env.GROKBOT_WEBHOOK_URL).length, 1);
     const quotaClaims = [...strictKv._data.keys()].filter((k) => k.startsWith("quota-claim:"));
     assert.equal(quotaClaims.length, 1);
     assert.equal(strictKv._data.get(dailyRateKey(raceUser.id, currentNow)), "1");
   } finally {
     nowMock.mock.restore();
+  }
+});
+
+test("429 note-claim collision deduplicates even when follow-up read misses or throws", async () => {
+  for (const mode of ["cached-miss", "read-throws"]) {
+    let currentNow = Date.parse("2026-12-27T10:00:00.000Z");
+    const nowMock = mock.method(Date, "now", () => currentNow);
+    const strictKv = throttledKv(() => currentNow);
+    const targetClaimKey = `note-claim:${mode}:1`;
+    let collided = false;
+    let bInitialMissInjected = false;
+
+    const kv = {
+      async get(key, type) {
+        if (key === targetClaimKey) {
+          if (collided) {
+            if (mode === "read-throws") throw new Error("kv read failed");
+            return null;
+          }
+          if (!bInitialMissInjected && strictKv._data.has(targetClaimKey)) {
+            bInitialMissInjected = true;
+            return null;
+          }
+        }
+        return strictKv.get(key, type);
+      },
+      async put(key, value) {
+        if (key === targetClaimKey && strictKv._data.has(targetClaimKey)) {
+          collided = true;
+          currentNow += 50;
+        }
+        return strictKv.put(key, value);
+      },
+      delete: (key) => strictKv.delete(key),
+    };
+
+    const env = { ...baseEnv, RATE_LIMIT: kv };
+    try {
+      const workerA = (await import(`../src/worker.js?neg-${mode}-a`)).default;
+      const workerB = (await import(`../src/worker.js?neg-${mode}-b`)).default;
+      let releaseFirst;
+      const firstStarted = new Promise((r) => {
+        releaseFirst = r;
+      });
+      let holdDone;
+      const holdPromise = new Promise((r) => {
+        holdDone = r;
+      });
+      let seenUpstream = 0;
+      globalThis.fetch = async (url, init) => {
+        calls.push({ url: String(url), init });
+        seenUpstream += 1;
+        if (seenUpstream === 1) {
+          releaseFirst();
+          await holdPromise;
+        }
+        return new Response("ok", { status: 200 });
+      };
+
+      const makeReq = () =>
+        new Request("https://relay.example.com/", {
+          method: "POST",
+          headers: { "X-Misskey-Hook-Secret": "hook-secret", "Content-Type": "application/json" },
+          body: notePayload({ id: mode }),
+        });
+
+      const pendingA = workerA.fetch(makeReq(), env, { waitUntil() {} });
+      await firstStarted;
+      const resB = await workerB.fetch(makeReq(), env, { waitUntil() {} });
+      holdDone();
+      const resA = await pendingA;
+
+      assert.equal(collided, true);
+      assert.deepEqual(await resA.json(), { ok: true, forwarded: true, upstreamStatus: 200 });
+      assert.deepEqual(await resB.json(), { ok: true, ignored: true, reason: "duplicate-note" });
+      assert.equal(seenUpstream, 1);
+    } finally {
+      nowMock.mock.restore();
+    }
+  }
+});
+
+test("same-second 429 write collision on quota-claim across separate worker instances retries at 8/10 and caps at 9/10", async () => {
+  for (const [initialCount, expectedForwards, expectedIgnored] of [
+    ["8", 2, 0],
+    ["9", 1, 1],
+  ]) {
+    let currentNow = Date.parse("2026-12-27T10:00:00.000Z");
+    const nowMock = mock.method(Date, "now", () => currentNow);
+    const strictKv = throttledKv(() => currentNow);
+    const qUser = { id: `q-429-${initialCount}`, username: `q429_${initialCount}`, host: null, isBot: false };
+    const rateKey = dailyRateKey(qUser.id, currentNow);
+    strictKv._data.set(rateKey, initialCount);
+    const targetBaseKey = `quota-base:${rateKey}`;
+    const targetClaimKey = `quota-claim:${rateKey}:1`;
+
+    let emptyReads = 0;
+    let releaseBothReads;
+    const bothReadEmpty = new Promise((resolve) => {
+      releaseBothReads = resolve;
+    });
+    let putCount = 0;
+    let quotaCollisions = 0;
+    let releaseFirstPut;
+    const firstPutDone = new Promise((resolve) => {
+      releaseFirstPut = resolve;
+    });
+
+    const racingKv = {
+      async get(key, type) {
+        const value = await strictKv.get(key, type);
+        if (key === targetBaseKey && value == null && emptyReads < 2) {
+          emptyReads += 1;
+          if (emptyReads === 2) releaseBothReads();
+          await bothReadEmpty;
+        }
+        return value;
+      },
+      async put(key, value) {
+        if (key === targetClaimKey) {
+          putCount += 1;
+          if (putCount === 1) {
+            await strictKv.put(key, value);
+            releaseFirstPut();
+            return;
+          }
+          await firstPutDone;
+          currentNow += 50;
+          try {
+            return await strictKv.put(key, value);
+          } catch (e) {
+            quotaCollisions += 1;
+            throw e;
+          }
+        }
+        return strictKv.put(key, value);
+      },
+      delete: (key) => strictKv.delete(key),
+    };
+
+    const env = {
+      ...baseEnv,
+      ALLOW_MUTUAL_FOLLOWS: "true",
+      MISSKEY_TOKEN: "ms-token",
+      RATE_LIMIT: racingKv,
+    };
+
+    try {
+      calls = [];
+      const workerA = (await import(`../src/worker.js?q429-${initialCount}-a`)).default;
+      const workerB = (await import(`../src/worker.js?q429-${initialCount}-b`)).default;
+      const makeReq = (id) =>
+        new Request("https://relay.example.com/", {
+          method: "POST",
+          headers: { "X-Misskey-Hook-Secret": "hook-secret", "Content-Type": "application/json" },
+          body: notePayload({ user: qUser, id }),
+        });
+
+      const [resA, resB] = await Promise.all([
+        workerA.fetch(makeReq(`q-${initialCount}-1`), env, { waitUntil() {} }),
+        workerB.fetch(makeReq(`q-${initialCount}-2`), env, { waitUntil() {} }),
+      ]);
+      const bodies = [await resA.json(), await resB.json()];
+      assert.equal(quotaCollisions, 1);
+      assert.equal(bodies.filter((b) => b.forwarded === true).length, expectedForwards);
+      assert.equal(bodies.filter((b) => b.reason === "rate-limited").length, expectedIgnored);
+      assert.equal(calls.filter((c) => c.url === env.GROKBOT_WEBHOOK_URL).length, expectedForwards);
+    } finally {
+      nowMock.mock.restore();
+    }
+  }
+});
+
+test("same-isolate quota tracking blocks 11th request even when KV returns stale claim read", async () => {
+  for (const separateBindingWrapper of [false, true]) {
+    let currentNow = Date.parse("2026-12-27T10:00:00.000Z");
+    const nowMock = mock.method(Date, "now", () => currentNow);
+    const strictKv = throttledKv(() => currentNow);
+    const staleUser = {
+      id: `stale-user-${separateBindingWrapper}`,
+      username: "stale",
+      host: null,
+      isBot: false,
+    };
+    const rateKey = dailyRateKey(staleUser.id, currentNow);
+    strictKv._data.set(rateKey, "9");
+
+    let hideClaims = false;
+    const makeView = () => ({
+      async get(key, type) {
+        if (hideClaims && (key.startsWith("quota-claim:") || key.startsWith("quota-base:"))) {
+          return null;
+        }
+        return strictKv.get(key, type);
+      },
+      put: (key, value) => strictKv.put(key, value),
+      delete: (key) => strictKv.delete(key),
+    });
+
+    const sharedView = makeView();
+    const env1 = {
+      ...baseEnv,
+      ALLOW_MUTUAL_FOLLOWS: "true",
+      MISSKEY_TOKEN: "ms-token",
+      RATE_LIMIT: sharedView,
+    };
+    const env2 = {
+      ...baseEnv,
+      ALLOW_MUTUAL_FOLLOWS: "true",
+      MISSKEY_TOKEN: "ms-token",
+      RATE_LIMIT: separateBindingWrapper ? makeView() : sharedView,
+    };
+
+    try {
+      let notifyStarted;
+      const firstForwardStarted = new Promise((r) => {
+        notifyStarted = r;
+      });
+      let releaseFirst;
+      const holdFirst = new Promise((r) => {
+        releaseFirst = r;
+      });
+      let forwardedCount = 0;
+      globalThis.fetch = async (url, init) => {
+        calls.push({ url: String(url), init });
+        if (String(url).endsWith("/users/relation")) {
+          return Response.json([{ isFollowing: true, isFollowed: true }]);
+        }
+        forwardedCount += 1;
+        if (forwardedCount === 1) {
+          notifyStarted();
+          await holdFirst;
+        }
+        return new Response("ok", { status: 200 });
+      };
+
+      const pending1 = post(notePayload({ user: staleUser, id: `stale-1-${separateBindingWrapper}` }), env1);
+      await firstForwardStarted;
+
+      currentNow += 1100;
+      hideClaims = true;
+      const res2 = await post(notePayload({ user: staleUser, id: `stale-2-${separateBindingWrapper}` }), env2);
+      assert.deepEqual(await res2.json(), { ok: true, ignored: true, reason: "rate-limited" });
+
+      hideClaims = false;
+      releaseFirst();
+      const res1 = await pending1;
+      assert.deepEqual(await res1.json(), { ok: true, forwarded: true, upstreamStatus: 200 });
+      assert.equal(forwardedCount, 1);
+      assert.equal(strictKv._data.get(rateKey), "10");
+    } finally {
+      nowMock.mock.restore();
+    }
   }
 });
 

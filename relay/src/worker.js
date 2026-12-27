@@ -28,6 +28,57 @@ const JST_DAY = new Intl.DateTimeFormat("sv-SE", {
 });
 const dailyRateLocks = new Map();
 const inFlightNotes = new Set();
+const inFlightQuotaClaims = new Map();
+const localQuotaLedgers = new WeakMap();
+
+function isRateLimitWriteError(err) {
+  return err?.status === 429 || /429|too many|one write|1 write|rate/i.test(String(err));
+}
+
+function trackInFlightQuota(key, attemptId, seq) {
+  let state = inFlightQuotaClaims.get(key);
+  if (!state) {
+    state = { active: new Set(), maxSeq: 0 };
+    inFlightQuotaClaims.set(key, state);
+  }
+  state.active.add(attemptId);
+  state.maxSeq = Math.max(state.maxSeq, seq);
+}
+
+function untrackInFlightQuota(key, attemptId) {
+  const state = inFlightQuotaClaims.get(key);
+  if (!state) return;
+  state.active.delete(attemptId);
+  if (state.active.size === 0) {
+    inFlightQuotaClaims.delete(key);
+  }
+}
+
+function getLocalLedger(storage, now = Date.now()) {
+  let map = localQuotaLedgers.get(storage);
+  if (!map) {
+    map = new Map();
+    localQuotaLedgers.set(storage, map);
+  }
+  if (map.size > 0) {
+    const cutoff = `${RATE_PREFIX}${JST_DAY.format(now - 86_400_000)}:`;
+    for (const k of map.keys()) {
+      if (k < cutoff) map.delete(k);
+    }
+  }
+  return map;
+}
+
+function ensureLocalEntry(ledger, key, base) {
+  let entry = ledger.get(key);
+  if (!entry) {
+    entry = { base, active: new Set(), committed: new Set(), maxSeq: 0 };
+    ledger.set(key, entry);
+  } else if (entry.base == null && base != null) {
+    entry.base = base;
+  }
+  return entry;
+}
 
 async function withKeyLock(map, key, fn) {
   const previous = map.get(key) ?? Promise.resolve();
@@ -306,35 +357,57 @@ function parseKvCount(raw) {
   return Number.isFinite(n) ? n : 0;
 }
 
-async function inspectQuota(storage, key) {
+async function inspectQuota(storage, key, now = Date.now()) {
+  const local = getLocalLedger(storage, now).get(key) ?? null;
+  const inFlight = inFlightQuotaClaims.get(key) ?? null;
   const rawBase = await storage.get(`${QUOTA_BASE_PREFIX}${key}`);
-  if (rawBase == null) {
+  if (rawBase == null && !local && !inFlight) {
     const main = parseKvCount(await storage.get(key));
     return { initialized: false, base: main, active: main, committed: main, nextSeq: 1 };
   }
-  const base = parseKvCount(rawBase);
-  let active = base;
-  let committed = base;
-  let seq = 1;
-  while (seq <= MAX_QUOTA_CLAIMS) {
-    const attemptId = await storage.get(`${QUOTA_CLAIM_PREFIX}${key}:${seq}`);
-    if (!attemptId) break;
-    const cancelled = Boolean(await storage.get(`${QUOTA_CANCEL_PREFIX}${key}:${attemptId}`));
-    if (!cancelled) {
-      active += 1;
-      if (Boolean(await storage.get(`${QUOTA_DONE_PREFIX}${key}:${attemptId}`))) {
-        committed += 1;
-      }
-    }
-    seq += 1;
+  const base =
+    rawBase != null
+      ? parseKvCount(rawBase)
+      : local?.base != null
+        ? local.base
+        : parseKvCount(await storage.get(key));
+  const activeIds = new Set(local ? local.active : []);
+  if (inFlight) {
+    for (const id of inFlight.active) activeIds.add(id);
   }
-  return { initialized: true, base, active, committed, nextSeq: seq };
+  const committedIds = new Set(local ? local.committed : []);
+  let seq = 1;
+  if (rawBase != null) {
+    while (seq <= MAX_QUOTA_CLAIMS) {
+      const attemptId = await storage.get(`${QUOTA_CLAIM_PREFIX}${key}:${seq}`);
+      if (!attemptId) break;
+      const cancelled = Boolean(await storage.get(`${QUOTA_CANCEL_PREFIX}${key}:${attemptId}`));
+      if (!cancelled) {
+        activeIds.add(attemptId);
+        if (Boolean(await storage.get(`${QUOTA_DONE_PREFIX}${key}:${attemptId}`))) {
+          committedIds.add(attemptId);
+        }
+      } else {
+        activeIds.delete(attemptId);
+        committedIds.delete(attemptId);
+      }
+      seq += 1;
+    }
+  }
+  const localMaxSeq = Math.max(local ? local.maxSeq : 0, inFlight ? inFlight.maxSeq : 0);
+  return {
+    initialized: rawBase != null,
+    base,
+    active: base + activeIds.size,
+    committed: base + committedIds.size,
+    nextSeq: Math.max(seq, localMaxSeq + 1),
+  };
 }
 
 export async function hasDailySlot(storage, userId, now = Date.now()) {
   const key = dailyRateKey(userId, now);
   try {
-    const state = await inspectQuota(storage, key);
+    const state = await inspectQuota(storage, key, now);
     return state.active < DAILY_LIMIT;
   } catch (e) {
     console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
@@ -346,19 +419,25 @@ export async function takeDailySlot(storage, userId, now = Date.now()) {
   const key = dailyRateKey(userId, now);
   return withKeyLock(dailyRateLocks, key, async () => {
     try {
-      const state = await inspectQuota(storage, key);
+      const state = await inspectQuota(storage, key, now);
       if (state.active >= DAILY_LIMIT || (state.initialized && state.nextSeq > MAX_QUOTA_CLAIMS)) {
         return false;
       }
       await storage.put(key, String(state.committed + 1), { expirationTtl: 86_400 });
+      const attemptId = crypto.randomUUID();
       if (state.initialized) {
-        const attemptId = crypto.randomUUID();
         await storage.put(`${QUOTA_CLAIM_PREFIX}${key}:${state.nextSeq}`, attemptId, {
           expirationTtl: 86_400,
         });
         await storage.put(`${QUOTA_DONE_PREFIX}${key}:${attemptId}`, "1", {
           expirationTtl: 86_400,
         });
+      }
+      const entry = ensureLocalEntry(getLocalLedger(storage, now), key, state.base);
+      entry.active.add(attemptId);
+      entry.committed.add(attemptId);
+      if (state.initialized) {
+        entry.maxSeq = Math.max(entry.maxSeq, state.nextSeq);
       }
       return true;
     } catch (e) {
@@ -373,7 +452,7 @@ async function reserveDailySlot(storage, userId, now = Date.now()) {
   return withKeyLock(dailyRateLocks, key, async () => {
     try {
       for (let attempt = 0; attempt < 3; attempt += 1) {
-        const state = await inspectQuota(storage, key);
+        const state = await inspectQuota(storage, key, now);
         if (state.active >= DAILY_LIMIT || state.nextSeq > MAX_QUOTA_CLAIMS) return null;
         if (!state.initialized) {
           const baseKey = `${QUOTA_BASE_PREFIX}${key}`;
@@ -397,6 +476,10 @@ async function reserveDailySlot(storage, userId, now = Date.now()) {
           console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
           return null;
         }
+        const entry = ensureLocalEntry(getLocalLedger(storage, now), key, state.base);
+        entry.active.add(attemptId);
+        entry.maxSeq = Math.max(entry.maxSeq, state.nextSeq);
+        trackInFlightQuota(key, attemptId, state.nextSeq);
         let settled = false;
         return {
           key,
@@ -404,29 +487,36 @@ async function reserveDailySlot(storage, userId, now = Date.now()) {
             if (settled) return;
             settled = true;
             await withKeyLock(dailyRateLocks, key, async () => {
-              if (commit === true) {
+              try {
+                if (commit === true) {
+                  entry.committed.add(attemptId);
+                  try {
+                    await storage.put(`${QUOTA_DONE_PREFIX}${key}:${attemptId}`, "1", {
+                      expirationTtl: 86_400,
+                    });
+                  } catch (e) {
+                    console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
+                    return;
+                  }
+                  try {
+                    const after = await inspectQuota(storage, key, now);
+                    await storage.put(key, String(after.committed), { expirationTtl: 86_400 });
+                  } catch (e) {
+                    console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
+                  }
+                  return;
+                }
+                entry.active.delete(attemptId);
+                entry.committed.delete(attemptId);
                 try {
-                  await storage.put(`${QUOTA_DONE_PREFIX}${key}:${attemptId}`, "1", {
+                  await storage.put(`${QUOTA_CANCEL_PREFIX}${key}:${attemptId}`, "1", {
                     expirationTtl: 86_400,
                   });
                 } catch (e) {
                   console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
-                  return;
                 }
-                try {
-                  const after = await inspectQuota(storage, key);
-                  await storage.put(key, String(after.committed), { expirationTtl: 86_400 });
-                } catch (e) {
-                  console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
-                }
-                return;
-              }
-              try {
-                await storage.put(`${QUOTA_CANCEL_PREFIX}${key}:${attemptId}`, "1", {
-                  expirationTtl: 86_400,
-                });
-              } catch (e) {
-                console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
+              } finally {
+                untrackInFlightQuota(key, attemptId);
               }
             });
           },
@@ -464,19 +554,30 @@ async function claimNote(storage, noteId) {
         try {
           await storage.put(claimKey, attemptId, { expirationTtl: SEEN_NOTE_TTL_SECONDS });
         } catch (e) {
-          let winner;
+          let winner = null;
           try {
             winner = await storage.get(claimKey);
           } catch (readErr) {
+            if (isRateLimitWriteError(e)) {
+              return { ok: false };
+            }
             console.warn(JSON.stringify({ error: "dedup-storage-write", detail: String(readErr) }));
             return { ok: true, async settle() {} };
           }
           if (winner) {
-            const cancelled = await storage.get(`${NOTE_CANCEL_PREFIX}${noteId}:${winner}`);
+            let cancelled = null;
+            try {
+              cancelled = await storage.get(`${NOTE_CANCEL_PREFIX}${noteId}:${winner}`);
+            } catch {
+              return { ok: false };
+            }
             if (!cancelled) {
               return { ok: false };
             }
             continue;
+          }
+          if (isRateLimitWriteError(e)) {
+            return { ok: false };
           }
           console.warn(JSON.stringify({ error: "dedup-storage-write", detail: String(e) }));
           return { ok: true, async settle() {} };
