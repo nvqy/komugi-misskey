@@ -406,6 +406,37 @@ test("config fails loudly on missing vars and placeholder owner", () => {
   );
 });
 
+test("config normalizes MISSKEY_HOST and validates webhook URLs", async () => {
+  for (const host of [
+    "misskey.example.com",
+    "https://Misskey.Example.com/",
+    "  https://Misskey.Example.com/  ",
+  ]) {
+    const cfg = config({ ...baseEnv, MISSKEY_HOST: host });
+    assert.equal(cfg.misskey, "https://misskey.example.com");
+    const res = await post(notePayload(), { ...baseEnv, MISSKEY_HOST: host });
+    assert.equal(res.status, 200);
+  }
+
+  assert.equal(
+    (await post(notePayload({ server: "misskey.example.com" }))).status,
+    403,
+  );
+  assert.throws(() => config({ ...baseEnv, MISSKEY_HOST: "ftp://misskey.example.com" }), /invalid misskey host/);
+  assert.throws(
+    () => config({ ...baseEnv, MISSKEY_HOST: "https://user:pass@misskey.example.com" }),
+    /invalid misskey host/,
+  );
+  assert.throws(
+    () => config({ ...baseEnv, GROKBOT_WEBHOOK_URL: "ftp://grokbot.example.com/webhook" }),
+    /invalid GROKBOT_WEBHOOK_URL/,
+  );
+  assert.throws(
+    () => config({ ...baseEnv, GROKBOT_WEBHOOK_URL: "not-a-url" }),
+    /invalid GROKBOT_WEBHOOK_URL/,
+  );
+});
+
 test("authorizeActor owner bypasses mutual checks", async () => {
   const cfg = config(baseEnv);
   const auth = await authorizeActor(owner, cfg);

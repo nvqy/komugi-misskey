@@ -9,10 +9,11 @@ GROKBOT_WEBHOOK_URL = "https://cursor.com/api/webhooks/YOUR_ROUTINE_ID"
 ALLOW_DM = "false"
 MISSKEY_HOST = "https://misskey.example.com"
 # 所有者のみが Grok Bot を起動（デフォルト）。相互フォロー許可は ALLOW_MUTUAL_FOLLOWS = "true"
-# 本番では実 ID を設定（ダミーのまま deploy すると Worker 起動時にエラー）
+# 本番では実 ID を設定（ダミーのまま deploy するとリクエスト受信時に HTTP 500 エラー）
 MISSKEY_OWNER_USER_ID = "owner_user_id"
 # ID を設定している場合は USERNAME は無視されます。ID のみ使うなら行ごとコメントアウト推奨。
 # MISSKEY_OWNER_USERNAME = "owner_user"
+# ボットアカウントを変更する場合は MISSKEY_BOT_USER_ID と MISSKEY_BOT_USERNAME を実アカウントに合わせる
 MISSKEY_BOT_USER_ID = "bot_user_id"
 MISSKEY_BOT_USERNAME = "komugi"
 ALLOW_MUTUAL_FOLLOWS = "false"

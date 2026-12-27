@@ -17,16 +17,57 @@ const JST_DAY = new Intl.DateTimeFormat("sv-SE", {
   day: "2-digit",
 });
 
+function parseHttpOrigin(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeMisskeyOrigin(raw) {
+  const trimmed = raw.trim();
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  const origin = parseHttpOrigin(candidate);
+  if (!origin) throw new Error("invalid misskey host");
+  return origin;
+}
+
+function validateHttpUrl(raw, name) {
+  const trimmed = raw.trim();
+  if (!/^https?:\/\//i.test(trimmed)) throw new Error(`invalid ${name}`);
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`invalid ${name}`);
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+    throw new Error(`invalid ${name}`);
+  }
+  return trimmed;
+}
+
 export function config(env) {
-  const misskey = (env.MISSKEY_HOST || env.MISSKEY_ORIGIN || "").replace(/\/$/, "");
+  const rawGrokbUrl = (env.GROKBOT_WEBHOOK_URL || "").trim();
+  const rawMisskey = (env.MISSKEY_HOST || env.MISSKEY_ORIGIN || "").trim();
   for (const [k, v] of [
-    ["GROKBOT_WEBHOOK_URL", env.GROKBOT_WEBHOOK_URL],
+    ["GROKBOT_WEBHOOK_URL", rawGrokbUrl],
     ["GROKBOT_WEBHOOK_SECRET", env.GROKBOT_WEBHOOK_SECRET],
     ["MISSKEY_HOOK_SECRET", env.MISSKEY_HOOK_SECRET],
-    ["misskey host", misskey],
+    ["misskey host", rawMisskey],
   ]) {
     if (!v) throw new Error(`missing ${k}`);
   }
+
+  const grokbUrl = validateHttpUrl(rawGrokbUrl, "GROKBOT_WEBHOOK_URL");
+  const misskey = normalizeMisskeyOrigin(rawMisskey);
 
   const ownerUserId = env.MISSKEY_OWNER_USER_ID || "";
   const ownerUsername = env.MISSKEY_OWNER_USERNAME || "";
@@ -37,7 +78,7 @@ export function config(env) {
   }
 
   return {
-    grokbUrl: env.GROKBOT_WEBHOOK_URL,
+    grokbUrl,
     grokbSecret: env.GROKBOT_WEBHOOK_SECRET,
     hookSecret: env.MISSKEY_HOOK_SECRET,
     misskey,
@@ -383,7 +424,7 @@ export default {
       return new Response("invalid json", { status: 400 });
     }
 
-    if (payload?.server !== cfg.misskey) {
+    if (parseHttpOrigin(payload?.server) !== cfg.misskey) {
       return new Response("unknown server", { status: 403 });
     }
 
