@@ -11,7 +11,7 @@
    - シークレット: ランダムな文字列（`MISSKEY_HOOK_SECRET` として Worker に保存）
    - イベント: `mention`, `reply`, `renote`（引用付きリノート用）
 
-オーナーアカウントのユーザー ID を控え、`MISSKEY_OWNER_USER_ID` に設定します。**ID を設定したら `MISSKEY_OWNER_USERNAME` は使われません**（`wrangler.toml.example` の USERNAME 行はコメントアウト推奨）。ID が難しい検証環境だけ `MISSKEY_OWNER_USERNAME`（ローカル `host == null` のみ）でも可。ダミーの `owner_user_id` のまま `wrangler deploy` を実行してもデプロイ自体は成功しますが、`config(env)` が `fetch` 内で評価されるため、実際のリクエスト受信時に Worker が HTTP 500 エラーを返します。また、二重メンション抑制と自己除外のため、`MISSKEY_BOT_USER_ID` にボットの実ユーザー ID を設定してください。`MISSKEY_BOT_USER_ID` に実 ID を設定した場合、`MISSKEY_BOT_USERNAME` は無視されます（`MISSKEY_OWNER_USER_ID` と同じ扱い）。`MISSKEY_BOT_USER_ID` をプレースホルダーの `bot_user_id` のままにする場合だけ、`MISSKEY_BOT_USERNAME` をボットの実ユーザー名に合わせて更新してください。
+オーナーアカウントのユーザー ID を控え、`MISSKEY_OWNER_USER_ID` に設定します。**ID を設定したら `MISSKEY_OWNER_USERNAME` は使われません**（`wrangler.toml.example` の USERNAME 行はコメントアウト推奨）。ID が難しい検証環境だけ `MISSKEY_OWNER_USERNAME`（ローカル `host == null` のみ）でも可。ダミーの `owner_user_id` のまま `wrangler deploy` を実行してもデプロイ自体は成功します。ただし、`MISSKEY_OWNER_USERNAME` も未設定またはプレースホルダーの `owner_user` のままの場合、`config(env)` が `fetch` 内で評価されて実際のリクエスト受信時に Worker が HTTP 500 エラーを返します（有効なローカルユーザー名を `MISSKEY_OWNER_USERNAME` に設定している場合はユーザー名フォールバックが適用されます）。また、二重メンション抑制と自己除外のため、`MISSKEY_BOT_USER_ID` にボットの実ユーザー ID を設定してください。`MISSKEY_BOT_USER_ID` に実 ID を設定した場合、`MISSKEY_BOT_USERNAME` は無視されます（`MISSKEY_OWNER_USER_ID` と同じ扱い）。`MISSKEY_BOT_USER_ID` をプレースホルダーの `bot_user_id` のままにする場合だけ、`MISSKEY_BOT_USERNAME` をボットの実ユーザー名に合わせて更新してください。
 
 ## 2. Cloudflare Worker（relay）
 
@@ -44,7 +44,7 @@ npx wrangler deploy
 | `ALLOW_MUTUAL_FOLLOWS` | `"true"` で相互フォローのみ追加許可（オフ推奨） |
 | `ENABLE_ACK_REACTION` | `"true"` で受信ノートに 👀（要 `MISSKEY_TOKEN`） |
 
-`wrangler.toml` の KV バインディング `RATE_LIMIT` を有効化すると、相互フォローの日次上限（10件/ユーザー/JST日）と、同一 `noteId` の 5 分間の重複配信抑制が有効になります。日次上限は転送前に KV で枠を確保し、転送先が失敗したときは返却します。Worker が異常終了して返却されなかった枠や重複抑制の記録は、それぞれの TTL（日次上限は 24 時間、重複抑制は 5 分）で失効します。同一 Worker isolate 内の同時リクエストはメモリ上で厳密に直列化されます。一方で、複数の Worker インスタンスにまたがる処理では Cloudflare KV にアトミックな Compare-And-Swap がなく結果整合性で動作するため、日次上限と 5 分間の重複配信抑制はいずれもインスタンス間ではベストエフォートになります。
+`wrangler.toml` の KV バインディング `RATE_LIMIT` を有効化すると、相互フォローの日次上限（10件/ユーザー/JST日）と、同一 `noteId` の 5 分間の重複配信抑制が有効になります。同一 Worker isolate 内で同じ `noteId` が同時に届いた場合は、メモリ上の `inFlightNotes` で重複配信を除外します。`RATE_LIMIT` KV は転送前に枠を確保して転送先が失敗したときに返却し、異常終了で返却されなかった枠や重複抑制の記録は TTL（日次上限は 24 時間、重複抑制は 5 分）で失効します。Cloudflare KV にはアトミックな Compare-And-Swap がなく結果整合性で動作するため、日次上限と 5 分間の重複配信抑制は KV ベースではベストエフォートになります（同一の `RATE_LIMIT` バインディングインスタンスを共有するリクエスト間ではメモリ上の `attemptId` 追跡も併用します）。
 
 ## 3. Grok Bot Webhook Routine
 
