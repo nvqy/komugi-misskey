@@ -44,7 +44,7 @@ npx wrangler deploy
 | `ALLOW_MUTUAL_FOLLOWS` | `"true"` で相互フォローのみ追加許可（オフ推奨） |
 | `ENABLE_ACK_REACTION` | `"true"` で受信ノートに 👀（要 `MISSKEY_TOKEN`） |
 
-`wrangler.toml` の KV バインディング `RATE_LIMIT` を有効化すると、相互フォローの日次上限（10件/ユーザー/JST日。転送前に KV で枠を確保し、転送先が失敗したときは返却）と、同一 `noteId` の 5 分間の重複配信抑制（同一 isolate 内の同時重複抑制と併用）が有効になります。いずれも単一の KV ビューや同一 isolate 内では厳密に調整されますが、離れたリージョン間では Cloudflare KV の結果整合性の範囲で動作します。
+`wrangler.toml` の KV バインディング `RATE_LIMIT` を有効化すると、相互フォローの日次上限（10件/ユーザー/JST日）と、同一 `noteId` の 5 分間の重複配信抑制が有効になります。日次上限は転送前に KV で枠を確保し、転送先が失敗したときは返却します。Worker が異常終了して返却されなかった枠や重複抑制の記録は、それぞれの TTL（日次上限は 24 時間、重複抑制は 5 分）で失効します。同一 Worker isolate 内の同時リクエストはメモリ上で厳密に直列化されます。一方で、複数の Worker インスタンスにまたがる処理では Cloudflare KV にアトミックな Compare-And-Swap がなく結果整合性で動作するため、日次上限と 5 分間の重複配信抑制はいずれもインスタンス間ではベストエフォートになります。
 
 ## 3. Grok Bot Webhook Routine
 
