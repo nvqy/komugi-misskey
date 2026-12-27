@@ -539,7 +539,7 @@ test("fast 502 followed by immediate retry stays under KV 1-write-per-second lim
     assert.equal(failed.status, 502);
     assert.equal(strictKv._data.get(rateKey), "9");
     assert.equal(strictKv._data.get("seen-note:kv-429-retry"), undefined);
-    assert.equal(strictKv._lastWriteMs.size, 0);
+    assert.equal(strictKv._lastWriteMs.has(rateKey), false);
 
     currentNow += 50;
     grokStatus = 200;
@@ -656,7 +656,7 @@ test("throttled 2xx quota commit persists across fresh worker instance via overf
     const second = await post(notePayload({ user: restartUser, id: "restart-2" }), env);
     assert.equal(second.status, 200);
     assert.equal(strictKv._data.get(rateKey), "9");
-    assert.equal(strictKv._data.get(`rate-slot:${rateKey}:10`), "1");
+    assert.equal(await hasDailySlot(strictKv, restartUser.id, currentNow), false);
 
     const freshWorker = (await import("../src/worker.js?fresh-instance-test")).default;
     currentNow += 1050;
@@ -781,6 +781,122 @@ test("deduplicates concurrent requests for the same noteId", async () => {
     bodies.find((b) => b.ignored === true),
     { ok: true, ignored: true, reason: "duplicate-note" },
   );
+});
+
+test("overlapping quota requests across separate worker instances respect daily limit", async () => {
+  let currentNow = Date.parse("2026-12-27T10:00:00.000Z");
+  const nowMock = mock.method(Date, "now", () => currentNow);
+  const strictKv = throttledKv(() => currentNow);
+  const crossUser = { id: "cross-quota-user", username: "crossq", host: null, isBot: false };
+  const rateKey = dailyRateKey(crossUser.id, currentNow);
+  strictKv._data.set(rateKey, "9");
+  const env = {
+    ...baseEnv,
+    ALLOW_MUTUAL_FOLLOWS: "true",
+    MISSKEY_TOKEN: "ms-token",
+    RATE_LIMIT: strictKv,
+  };
+
+  let releaseFirstForward;
+  let firstForwardStarted;
+  const firstStarted = new Promise((resolve) => {
+    firstForwardStarted = resolve;
+  });
+  const firstGate = new Promise((resolve) => {
+    releaseFirstForward = resolve;
+  });
+
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    if (String(url).endsWith("/users/relation")) {
+      return Response.json([{ isFollowing: true, isFollowed: true }]);
+    }
+    firstForwardStarted();
+    await firstGate;
+    return new Response("ok", { status: 200 });
+  };
+
+  try {
+    const workerA = (await import("../src/worker.js?cross-quota-a")).default;
+    const workerB = (await import("../src/worker.js?cross-quota-b")).default;
+    const makeReq = (id) =>
+      new Request("https://relay.example.com/", {
+        method: "POST",
+        headers: { "X-Misskey-Hook-Secret": "hook-secret", "Content-Type": "application/json" },
+        body: notePayload({ user: crossUser, id }),
+      });
+
+    const pendingA = workerA.fetch(makeReq("cross-q-1"), env, { waitUntil() {} });
+    await firstStarted;
+
+    currentNow += 50;
+    const resB = await workerB.fetch(makeReq("cross-q-2"), env, { waitUntil() {} });
+    assert.equal(resB.status, 200);
+    assert.deepEqual(await resB.json(), { ok: true, ignored: true, reason: "rate-limited" });
+
+    releaseFirstForward();
+    const resA = await pendingA;
+    assert.equal(resA.status, 200);
+    assert.deepEqual(await resA.json(), { ok: true, forwarded: true, upstreamStatus: 200 });
+    assert.equal(calls.filter((c) => c.url === env.GROKBOT_WEBHOOK_URL).length, 1);
+    assert.equal(strictKv._data.get(rateKey), "10");
+  } finally {
+    nowMock.mock.restore();
+  }
+});
+
+test("overlapping same-noteId deliveries across separate worker instances deduplicate", async () => {
+  let currentNow = Date.parse("2026-12-27T10:00:00.000Z");
+  const nowMock = mock.method(Date, "now", () => currentNow);
+  const strictKv = throttledKv(() => currentNow);
+  const env = {
+    ...baseEnv,
+    RATE_LIMIT: strictKv,
+  };
+
+  let releaseFirstForward;
+  let firstForwardStarted;
+  const firstStarted = new Promise((resolve) => {
+    firstForwardStarted = resolve;
+  });
+  const firstGate = new Promise((resolve) => {
+    releaseFirstForward = resolve;
+  });
+
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    firstForwardStarted();
+    await firstGate;
+    return new Response("ok", { status: 200 });
+  };
+
+  try {
+    const workerA = (await import("../src/worker.js?cross-dedup-a")).default;
+    const workerB = (await import("../src/worker.js?cross-dedup-b")).default;
+    const makeReq = () =>
+      new Request("https://relay.example.com/", {
+        method: "POST",
+        headers: { "X-Misskey-Hook-Secret": "hook-secret", "Content-Type": "application/json" },
+        body: notePayload({ id: "cross-same-1" }),
+      });
+
+    const pendingA = workerA.fetch(makeReq(), env, { waitUntil() {} });
+    await firstStarted;
+
+    currentNow += 50;
+    const resB = await workerB.fetch(makeReq(), env, { waitUntil() {} });
+    assert.equal(resB.status, 200);
+    assert.deepEqual(await resB.json(), { ok: true, ignored: true, reason: "duplicate-note" });
+
+    releaseFirstForward();
+    const resA = await pendingA;
+    assert.equal(resA.status, 200);
+    assert.deepEqual(await resA.json(), { ok: true, forwarded: true, upstreamStatus: 200 });
+    assert.equal(calls.filter((c) => c.url === env.GROKBOT_WEBHOOK_URL).length, 1);
+    assert.equal(strictKv._data.get("seen-note:cross-same-1"), "1");
+  } finally {
+    nowMock.mock.restore();
+  }
 });
 
 test("takeDailySlot increments per JST day", async () => {
