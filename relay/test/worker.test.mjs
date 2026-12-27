@@ -117,12 +117,15 @@ test("normalizeNoteEvent maps fields", () => {
     userId: "owner-id",
     username: "owner_user",
     host: null,
+    isOwner: false,
     visibility: "public",
     localOnly: false,
     text: "hi",
     cw: null,
     fileCount: 0,
+    files: [],
     hasPoll: false,
+    poll: null,
     renote: null,
     url: `${misskey}/notes/n1`,
     createdAt: "2026-01-01T00:00:00.000Z",
@@ -165,12 +168,24 @@ test("normalizeNoteEvent maps quote renote, localOnly, fileCount, and hasPoll", 
     userId: "owner-id",
     username: "owner_user",
     host: null,
+    isOwner: false,
     visibility: "followers",
     localOnly: true,
     text: "quoting this",
     cw: "quote cw",
     fileCount: 2,
+    files: [
+      { name: null, type: null, comment: null, isSensitive: false },
+      { name: null, type: null, comment: null, isSensitive: false },
+    ],
     hasPoll: true,
+    poll: {
+      multiple: false,
+      choices: [
+        { text: "yes", votes: 0 },
+        { text: "no", votes: 0 },
+      ],
+    },
     renote: {
       noteId: "orig1",
       userId: "u2",
@@ -181,7 +196,9 @@ test("normalizeNoteEvent maps quote renote, localOnly, fileCount, and hasPoll", 
       cw: "spoiler",
       text: "original body",
       fileCount: 3,
+      files: [],
       hasPoll: false,
+      poll: null,
     },
     url: `${misskey}/notes/q1`,
     createdAt: "2026-01-02T00:00:00.000Z",
@@ -252,6 +269,44 @@ test("owner mention forwards normalized payload with bearer auth", async () => {
   assert.equal(body.eventType, "mention");
   assert.equal(body.noteId, "n1");
   assert.equal(body.userId, "owner-id");
+  assert.equal(body.isOwner, true);
+});
+
+test("forwards isOwner, files metadata, and poll details", async () => {
+  const env = {
+    ...baseEnv,
+    ALLOW_MUTUAL_FOLLOWS: "true",
+    MISSKEY_TOKEN: "ms-token",
+  };
+  const files = [
+    { name: "cat.png", type: "image/png", comment: "sleeping cat", isSensitive: true },
+    null,
+  ];
+  const poll = {
+    multiple: true,
+    choices: [
+      { text: "tea", votes: 3 },
+      { text: "coffee", votes: 5 },
+    ],
+  };
+
+  const ownerRes = await post(notePayload({ id: "own1", files, poll }), env);
+  assert.equal(ownerRes.status, 200);
+  const ownerBody = JSON.parse(calls.at(-1).init.body);
+  assert.equal(ownerBody.isOwner, true);
+  assert.deepEqual(ownerBody.files, [
+    { name: "cat.png", type: "image/png", comment: "sleeping cat", isSensitive: true },
+  ]);
+  assert.deepEqual(ownerBody.poll, poll);
+
+  const mutualRes = await post(notePayload({ id: "mut1", user: stranger, files, poll }), env);
+  assert.equal(mutualRes.status, 200);
+  const mutualBody = JSON.parse(calls.at(-1).init.body);
+  assert.equal(mutualBody.isOwner, false);
+  assert.deepEqual(mutualBody.files, [
+    { name: "cat.png", type: "image/png", comment: "sleeping cat", isSensitive: true },
+  ]);
+  assert.deepEqual(mutualBody.poll, poll);
 });
 
 test("non-owner ignored by default", async () => {

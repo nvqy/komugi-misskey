@@ -124,6 +124,31 @@ function noteFileCount(note) {
       : 0;
 }
 
+function summarizeFiles(note) {
+  if (!Array.isArray(note?.files)) return [];
+  return note.files
+    .filter((f) => f && typeof f === "object" && !Array.isArray(f))
+    .map((f) => ({
+      name: f.name ?? null,
+      type: f.type ?? null,
+      comment: f.comment ?? null,
+      isSensitive: f.isSensitive === true,
+    }));
+}
+
+function summarizePoll(note) {
+  if (!note?.poll || typeof note.poll !== "object" || !Array.isArray(note.poll.choices)) {
+    return null;
+  }
+  return {
+    multiple: note.poll.multiple === true,
+    choices: note.poll.choices.map((c) => ({
+      text: c?.text ?? "",
+      votes: typeof c?.votes === "number" ? c.votes : 0,
+    })),
+  };
+}
+
 function normalizeRenote(renote) {
   if (!renote || typeof renote !== "object" || Array.isArray(renote)) return null;
   const user = renote.user ?? {};
@@ -137,7 +162,9 @@ function normalizeRenote(renote) {
     cw: renote.cw ?? null,
     text: renote.text ?? null,
     fileCount: noteFileCount(renote),
+    files: summarizeFiles(renote),
     hasPoll: renote.poll != null,
+    poll: summarizePoll(renote),
   };
 }
 
@@ -155,7 +182,7 @@ export function isNoteHook(payload) {
   );
 }
 
-export function normalizeNoteEvent(payload, misskeyOrigin) {
+export function normalizeNoteEvent(payload, misskeyOrigin, options = {}) {
   const note = payload.body?.note ?? {};
   const user = note.user ?? {};
   const base = misskeyOrigin.replace(/\/$/, "");
@@ -167,12 +194,15 @@ export function normalizeNoteEvent(payload, misskeyOrigin) {
     userId: user.id ?? null,
     username: user.username ?? null,
     host: user.host ?? null,
+    isOwner: options.isOwner === true,
     visibility: note.visibility ?? null,
     localOnly: note.localOnly === true,
     text: note.text ?? null,
     cw: note.cw ?? null,
     fileCount: noteFileCount(note),
+    files: summarizeFiles(note),
     hasPoll: note.poll != null,
+    poll: summarizePoll(note),
     renote: normalizeRenote(note.renote),
     url: note.id ? `${base}/notes/${note.id}` : null,
     createdAt: note.createdAt ?? null,
@@ -420,7 +450,7 @@ export async function processNoteEvent(cfg, payload, ctx) {
     return ignored(auth.reason);
   }
 
-  const normalized = normalizeNoteEvent(payload, cfg.misskey);
+  const normalized = normalizeNoteEvent(payload, cfg.misskey, { isOwner: isOwner(user, cfg) });
   const res = await forwardToGrokBot(cfg, normalized);
   console.log(
     JSON.stringify({
