@@ -7,6 +7,7 @@ import worker, {
   isBotOrSelf,
   authorizeActor,
   dailyRateKey,
+  hasDailySlot,
   takeDailySlot,
   isNoteHook,
   isDuplicateMentionEvent,
@@ -298,6 +299,19 @@ test("duplicate mention uses bot username when bot user id unset", async () => {
   assert.equal(isDuplicateMentionEvent(JSON.parse(payload), config(env)), true);
 });
 
+test("drops duplicate quote or renote when reply targets bot", async () => {
+  for (const type of ["quote", "renote"]) {
+    const payload = notePayload({
+      type,
+      renoteId: "orig1",
+      reply: { user: { id: "bot-id", username: "komugi", host: null } },
+    });
+    const res = await post(payload);
+    assert.deepEqual(await res.json(), { ok: true, ignored: true, reason: "duplicate-mention" });
+  }
+  assert.equal(calls.length, 0);
+});
+
 test("drops DM notes unless ALLOW_DM is enabled", async () => {
   const res = await post(notePayload({ visibility: "specified" }));
   assert.deepEqual(await res.json(), { ok: true, ignored: true, reason: "dm-not-allowed" });
@@ -377,6 +391,45 @@ test("passes grokbot error status through without upstream body", async () => {
   const body = await res.json();
   assert.equal(body.ok, false);
   assert.equal(body.upstreamStatus, 502);
+});
+
+test("upstream 502 does not consume mutual follower daily slot", async () => {
+  const kv = fakeKv();
+  const env = {
+    ...baseEnv,
+    ALLOW_MUTUAL_FOLLOWS: "true",
+    MISSKEY_TOKEN: "ms-token",
+    RATE_LIMIT: kv,
+  };
+  grokStatus = 502;
+  const failed = await post(notePayload({ user: stranger, id: "retry-note" }), env);
+  assert.equal(failed.status, 502);
+  assert.equal(kv._data.get(dailyRateKey(stranger.id)), undefined);
+  assert.equal(await hasDailySlot(kv, stranger.id), true);
+
+  grokStatus = 200;
+  const succeeded = await post(notePayload({ user: stranger, id: "retry-note" }), env);
+  assert.equal(succeeded.status, 200);
+  assert.equal(kv._data.get(dailyRateKey(stranger.id)), "1");
+});
+
+test("deduplicates retried noteId after 200 but allows retry after 502", async () => {
+  const kv = fakeKv();
+  const env = { ...baseEnv, RATE_LIMIT: kv };
+
+  grokStatus = 502;
+  const first = await post(notePayload({ id: "dedup-1" }), env);
+  assert.equal(first.status, 502);
+  assert.equal(kv._data.get("seen-note:dedup-1"), undefined);
+
+  grokStatus = 200;
+  const second = await post(notePayload({ id: "dedup-1" }), env);
+  assert.equal(second.status, 200);
+  assert.equal(kv._data.get("seen-note:dedup-1"), "1");
+
+  const duplicate = await post(notePayload({ id: "dedup-1" }), env);
+  assert.deepEqual(await duplicate.json(), { ok: true, ignored: true, reason: "duplicate-note" });
+  assert.equal(calls.length, 2);
 });
 
 test("takeDailySlot increments per JST day", async () => {

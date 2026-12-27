@@ -6,6 +6,8 @@ const NOTE_HOOK_TYPES = new Set(["mention", "reply", "quote"]);
 const MAX_HOOK_BODY_BYTES = 64 * 1024;
 const DAILY_LIMIT = 10;
 const RATE_PREFIX = "daily-rate:";
+const SEEN_NOTE_PREFIX = "seen-note:";
+const SEEN_NOTE_TTL_SECONDS = 300;
 const UA = "komugi-misskey-relay/1.0";
 const PLACEHOLDER_OWNER_IDS = new Set(["", "owner_user_id"]);
 const PLACEHOLDER_OWNER_NAMES = new Set(["", "owner_user"]);
@@ -208,6 +210,14 @@ export function isDuplicateMentionEvent(payload, cfg) {
   return isBotAccount(replyUser, cfg) || isBotAccount(renoteUser, cfg);
 }
 
+function isDuplicateNoteEvent(payload, cfg) {
+  if (isDuplicateMentionEvent(payload, cfg)) return true;
+  if ((payload.type !== "renote" && payload.type !== "quote") || (!cfg.botUserId && !cfg.botUsername)) {
+    return false;
+  }
+  return isBotAccount(payload.body?.note?.reply?.user ?? null, cfg);
+}
+
 function ignored(reason) {
   return Response.json({ ok: true, ignored: true, reason });
 }
@@ -222,6 +232,16 @@ function parseKvCount(raw) {
   return Number.isFinite(n) ? n : 0;
 }
 
+export async function hasDailySlot(storage, userId, now = Date.now()) {
+  const key = dailyRateKey(userId, now);
+  try {
+    return parseKvCount(await storage.get(key)) < DAILY_LIMIT;
+  } catch (e) {
+    console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
+    return false;
+  }
+}
+
 export async function takeDailySlot(storage, userId, now = Date.now()) {
   const key = dailyRateKey(userId, now);
   try {
@@ -232,6 +252,23 @@ export async function takeDailySlot(storage, userId, now = Date.now()) {
   } catch (e) {
     console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
     return false;
+  }
+}
+
+async function hasSeenNote(storage, noteId) {
+  try {
+    return Boolean(await storage.get(`${SEEN_NOTE_PREFIX}${noteId}`));
+  } catch (e) {
+    console.warn(JSON.stringify({ error: "dedup-storage-read", detail: String(e) }));
+    return false;
+  }
+}
+
+async function markSeenNote(storage, noteId) {
+  try {
+    await storage.put(`${SEEN_NOTE_PREFIX}${noteId}`, "1", { expirationTtl: SEEN_NOTE_TTL_SECONDS });
+  } catch (e) {
+    console.warn(JSON.stringify({ error: "dedup-storage-write", detail: String(e) }));
   }
 }
 
@@ -317,7 +354,7 @@ async function maybeAck(cfg, noteId, ctx) {
 }
 
 export async function authorizeActor(user, cfg) {
-  if (isOwner(user, cfg)) return { allowed: true };
+  if (isOwner(user, cfg)) return { allowed: true, consumeDailySlot: false };
 
   if (!cfg.allowMutual) {
     return { allowed: false, reason: "not-owner" };
@@ -346,16 +383,16 @@ export async function authorizeActor(user, cfg) {
   }
 
   if (!cfg.rateLimit) {
-    return { allowed: true };
+    return { allowed: true, consumeDailySlot: false };
   }
 
-  const slot = await takeDailySlot(cfg.rateLimit, user.id);
+  const slot = await hasDailySlot(cfg.rateLimit, user.id);
   if (!slot) return { allowed: false, reason: "rate-limited" };
-  return { allowed: true };
+  return { allowed: true, consumeDailySlot: true };
 }
 
 export async function processNoteEvent(cfg, payload, ctx) {
-  if (isDuplicateMentionEvent(payload, cfg)) {
+  if (isDuplicateNoteEvent(payload, cfg)) {
     return ignored("duplicate-mention");
   }
 
@@ -370,6 +407,10 @@ export async function processNoteEvent(cfg, payload, ctx) {
   }
 
   if (isBotOrSelf(user, cfg)) return ignored("bot-or-self");
+
+  if (cfg.rateLimit && (await hasSeenNote(cfg.rateLimit, note.id))) {
+    return ignored("duplicate-note");
+  }
 
   const auth = await authorizeActor(user, cfg);
   if (!auth.allowed) {
@@ -390,7 +431,11 @@ export async function processNoteEvent(cfg, payload, ctx) {
     }),
   );
 
-  if (res.ok) await maybeAck(cfg, note.id, ctx);
+  if (res.ok) {
+    if (auth.consumeDailySlot) await takeDailySlot(cfg.rateLimit, user.id);
+    if (cfg.rateLimit) await markSeenNote(cfg.rateLimit, note.id);
+    await maybeAck(cfg, note.id, ctx);
+  }
   return grokRelayResponse(res);
 }
 
