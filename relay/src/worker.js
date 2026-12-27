@@ -18,6 +18,27 @@ const JST_DAY = new Intl.DateTimeFormat("sv-SE", {
   month: "2-digit",
   day: "2-digit",
 });
+const dailyRateLocks = new Map();
+const inFlightNotes = new Set();
+
+async function withKeyLock(map, key, fn) {
+  const previous = map.get(key) ?? Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => {
+    release = resolve;
+  });
+  const chained = previous.then(() => current);
+  map.set(key, chained);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (map.get(key) === chained) {
+      map.delete(key);
+    }
+  }
+}
 
 function parseHttpOrigin(raw) {
   if (typeof raw !== "string") return null;
@@ -27,6 +48,7 @@ function parseHttpOrigin(raw) {
     const parsed = new URL(trimmed);
     if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) return null;
     if (parsed.username || parsed.password) return null;
+    if (parsed.pathname !== "/" || parsed.search !== "" || parsed.hash !== "") return null;
     return parsed.origin;
   } catch {
     return null;
@@ -35,7 +57,17 @@ function parseHttpOrigin(raw) {
 
 function normalizeMisskeyOrigin(raw) {
   const trimmed = raw.trim();
-  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  let candidate;
+  if (/^https?:\/\//i.test(trimmed)) {
+    candidate = trimmed;
+  } else {
+    const withoutTrailingSlash = trimmed.endsWith("/") ? trimmed.slice(0, -1) : trimmed;
+    if (withoutTrailingSlash.includes("/")) throw new Error("invalid misskey host");
+    if (/^[a-z][a-z0-9+.-]*:/i.test(withoutTrailingSlash) && !/^[^:]+:\d+$/.test(withoutTrailingSlash)) {
+      throw new Error("invalid misskey host");
+    }
+    candidate = `https://${trimmed}`;
+  }
   const origin = parseHttpOrigin(candidate);
   if (!origin) throw new Error("invalid misskey host");
   return origin;
@@ -51,6 +83,9 @@ function validateHttpUrl(raw, name) {
     throw new Error(`invalid ${name}`);
   }
   if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+    throw new Error(`invalid ${name}`);
+  }
+  if (parsed.username || parsed.password) {
     throw new Error(`invalid ${name}`);
   }
   return trimmed;
@@ -78,14 +113,15 @@ export function config(env) {
   if (!hasOwnerId && !hasOwnerName) {
     throw new Error("missing owner: set MISSKEY_OWNER_USER_ID or MISSKEY_OWNER_USERNAME");
   }
+  const hasBotId = !PLACEHOLDER_BOT_IDS.has(env.MISSKEY_BOT_USER_ID || "");
 
   return {
     grokbUrl,
     grokbSecret: env.GROKBOT_WEBHOOK_SECRET,
     hookSecret: env.MISSKEY_HOOK_SECRET,
     misskey,
-    botUserId: PLACEHOLDER_BOT_IDS.has(env.MISSKEY_BOT_USER_ID || "") ? "" : env.MISSKEY_BOT_USER_ID,
-    botUsername: env.MISSKEY_BOT_USERNAME || "",
+    botUserId: hasBotId ? env.MISSKEY_BOT_USER_ID : "",
+    botUsername: hasBotId ? "" : (env.MISSKEY_BOT_USERNAME || ""),
     ownerUserId: hasOwnerId ? ownerUserId : "",
     ownerUsername: hasOwnerId ? "" : ownerUsername,
     allowMutual: env.ALLOW_MUTUAL_FOLLOWS === "true",
@@ -274,15 +310,37 @@ export async function hasDailySlot(storage, userId, now = Date.now()) {
 
 export async function takeDailySlot(storage, userId, now = Date.now()) {
   const key = dailyRateKey(userId, now);
-  try {
-    const current = parseKvCount(await storage.get(key));
-    if (current >= DAILY_LIMIT) return false;
-    await storage.put(key, String(current + 1), { expirationTtl: 86_400 });
-    return true;
-  } catch (e) {
-    console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
-    return false;
-  }
+  return withKeyLock(dailyRateLocks, key, async () => {
+    try {
+      const current = parseKvCount(await storage.get(key));
+      if (current >= DAILY_LIMIT) return false;
+      await storage.put(key, String(current + 1), { expirationTtl: 86_400 });
+      return true;
+    } catch (e) {
+      console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
+      return false;
+    }
+  });
+}
+
+export async function releaseDailySlot(storage, userId, now = Date.now()) {
+  const key = dailyRateKey(userId, now);
+  return withKeyLock(dailyRateLocks, key, async () => {
+    try {
+      const current = parseKvCount(await storage.get(key));
+      if (current <= 1) {
+        if (typeof storage.delete === "function") {
+          await storage.delete(key);
+        } else {
+          await storage.put(key, "0", { expirationTtl: 86_400 });
+        }
+      } else {
+        await storage.put(key, String(current - 1), { expirationTtl: 86_400 });
+      }
+    } catch (e) {
+      console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
+    }
+  });
 }
 
 async function hasSeenNote(storage, noteId) {
@@ -299,6 +357,16 @@ async function markSeenNote(storage, noteId) {
     await storage.put(`${SEEN_NOTE_PREFIX}${noteId}`, "1", { expirationTtl: SEEN_NOTE_TTL_SECONDS });
   } catch (e) {
     console.warn(JSON.stringify({ error: "dedup-storage-write", detail: String(e) }));
+  }
+}
+
+async function unmarkSeenNote(storage, noteId) {
+  try {
+    if (typeof storage.delete === "function") {
+      await storage.delete(`${SEEN_NOTE_PREFIX}${noteId}`);
+    }
+  } catch (e) {
+    console.warn(JSON.stringify({ error: "dedup-storage-delete", detail: String(e) }));
   }
 }
 
@@ -366,7 +434,13 @@ async function forwardToGrokBot(cfg, body) {
 }
 
 function grokRelayResponse(res) {
-  return Response.json({ ok: res.ok, forwarded: res.ok, upstreamStatus: res.status }, { status: res.status });
+  const status =
+    res.status === 204 || res.status === 205 || res.status === 304
+      ? res.ok
+        ? 200
+        : 502
+      : res.status;
+  return Response.json({ ok: res.ok, forwarded: res.ok, upstreamStatus: res.status }, { status });
 }
 
 async function maybeAck(cfg, noteId, ctx) {
@@ -384,7 +458,7 @@ async function maybeAck(cfg, noteId, ctx) {
 }
 
 export async function authorizeActor(user, cfg) {
-  if (isOwner(user, cfg)) return { allowed: true, consumeDailySlot: false };
+  if (isOwner(user, cfg)) return { allowed: true, reservedDailySlot: false };
 
   if (!cfg.allowMutual) {
     return { allowed: false, reason: "not-owner" };
@@ -413,12 +487,12 @@ export async function authorizeActor(user, cfg) {
   }
 
   if (!cfg.rateLimit) {
-    return { allowed: true, consumeDailySlot: false };
+    return { allowed: true, reservedDailySlot: false };
   }
 
-  const slot = await hasDailySlot(cfg.rateLimit, user.id);
+  const slot = await takeDailySlot(cfg.rateLimit, user.id);
   if (!slot) return { allowed: false, reason: "rate-limited" };
-  return { allowed: true, consumeDailySlot: true };
+  return { allowed: true, reservedDailySlot: true };
 }
 
 export async function processNoteEvent(cfg, payload, ctx) {
@@ -438,35 +512,47 @@ export async function processNoteEvent(cfg, payload, ctx) {
 
   if (isBotOrSelf(user, cfg)) return ignored("bot-or-self");
 
-  if (cfg.rateLimit && (await hasSeenNote(cfg.rateLimit, note.id))) {
+  if (inFlightNotes.has(note.id)) {
     return ignored("duplicate-note");
   }
+  inFlightNotes.add(note.id);
 
-  const auth = await authorizeActor(user, cfg);
-  if (!auth.allowed) {
-    if (auth.status === 503) {
-      return new Response("relation check unavailable", { status: 503 });
+  try {
+    if (cfg.rateLimit && (await hasSeenNote(cfg.rateLimit, note.id))) {
+      return ignored("duplicate-note");
     }
-    return ignored(auth.reason);
-  }
 
-  const normalized = normalizeNoteEvent(payload, cfg.misskey, { isOwner: isOwner(user, cfg) });
-  const res = await forwardToGrokBot(cfg, normalized);
-  console.log(
-    JSON.stringify({
-      eventType: payload.type,
-      noteId: note.id,
-      userId: user.id,
-      grokbStatus: res.status,
-    }),
-  );
+    const auth = await authorizeActor(user, cfg);
+    if (!auth.allowed) {
+      if (auth.status === 503) {
+        return new Response("relation check unavailable", { status: 503 });
+      }
+      return ignored(auth.reason);
+    }
 
-  if (res.ok) {
-    if (auth.consumeDailySlot) await takeDailySlot(cfg.rateLimit, user.id);
     if (cfg.rateLimit) await markSeenNote(cfg.rateLimit, note.id);
-    await maybeAck(cfg, note.id, ctx);
+
+    const normalized = normalizeNoteEvent(payload, cfg.misskey, { isOwner: isOwner(user, cfg) });
+    const res = await forwardToGrokBot(cfg, normalized);
+    console.log(
+      JSON.stringify({
+        eventType: payload.type,
+        noteId: note.id,
+        userId: user.id,
+        grokbStatus: res.status,
+      }),
+    );
+
+    if (res.ok) {
+      await maybeAck(cfg, note.id, ctx);
+    } else {
+      if (auth.reservedDailySlot) await releaseDailySlot(cfg.rateLimit, user.id);
+      if (cfg.rateLimit) await unmarkSeenNote(cfg.rateLimit, note.id);
+    }
+    return grokRelayResponse(res);
+  } finally {
+    inFlightNotes.delete(note.id);
   }
-  return grokRelayResponse(res);
 }
 
 export default {

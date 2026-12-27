@@ -40,6 +40,9 @@ function fakeKv() {
     async put(key, value) {
       data.set(key, value);
     },
+    async delete(key) {
+      data.delete(key);
+    },
     _data: data,
   };
 }
@@ -58,7 +61,10 @@ beforeEach(() => {
       }
       return Response.json({});
     }
-    return new Response("ok", { status: grokStatus });
+    return new Response(
+      grokStatus === 204 || grokStatus === 205 || grokStatus === 304 ? null : "ok",
+      { status: grokStatus },
+    );
   };
 });
 afterEach(() => {
@@ -388,6 +394,16 @@ test("drops bots and self", async () => {
   assert.equal(calls.length, 0);
 });
 
+test("bot user id takes precedence over bot username", () => {
+  const cfg = config({
+    ...baseEnv,
+    MISSKEY_BOT_USER_ID: "real-bot-id",
+    MISSKEY_BOT_USERNAME: "komugi",
+  });
+  assert.equal(isBotOrSelf({ id: "user-komugi", username: "komugi", host: null, isBot: false }, cfg), false);
+  assert.equal(isBotOrSelf({ id: "real-bot-id", username: "other", host: null, isBot: false }, cfg), true);
+});
+
 test("mutual follow mode with rate limit", async () => {
   const kv = fakeKv();
   const env = {
@@ -448,6 +464,13 @@ test("passes grokbot error status through without upstream body", async () => {
   assert.equal(body.upstreamStatus, 502);
 });
 
+test("maps upstream 204 to HTTP 200 with upstreamStatus 204", async () => {
+  grokStatus = 204;
+  const res = await post(notePayload({ id: "n-204" }));
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true, forwarded: true, upstreamStatus: 204 });
+});
+
 test("upstream 502 does not consume mutual follower daily slot", async () => {
   const kv = fakeKv();
   const env = {
@@ -468,6 +491,35 @@ test("upstream 502 does not consume mutual follower daily slot", async () => {
   assert.equal(kv._data.get(dailyRateKey(stranger.id)), "1");
 });
 
+test("concurrent mutual requests cannot bypass daily limit", async () => {
+  const kv = fakeKv();
+  await kv.put(dailyRateKey(stranger.id), "9");
+  const env = {
+    ...baseEnv,
+    ALLOW_MUTUAL_FOLLOWS: "true",
+    MISSKEY_TOKEN: "ms-token",
+    RATE_LIMIT: kv,
+  };
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    if (String(url).endsWith("/users/relation")) {
+      return Response.json([{ isFollowing: true, isFollowed: true }]);
+    }
+    return new Response("ok", { status: 200 });
+  };
+
+  const [r1, r2] = await Promise.all([
+    post(notePayload({ user: stranger, id: "race-1" }), env),
+    post(notePayload({ user: stranger, id: "race-2" }), env),
+  ]);
+  const bodies = await Promise.all([r1.json(), r2.json()]);
+  assert.equal(calls.filter((c) => c.url === env.GROKBOT_WEBHOOK_URL).length, 1);
+  assert.equal(bodies.filter((b) => b.forwarded === true).length, 1);
+  assert.equal(bodies.filter((b) => b.reason === "rate-limited").length, 1);
+  assert.equal(kv._data.get(dailyRateKey(stranger.id)), "10");
+});
+
 test("deduplicates retried noteId after 200 but allows retry after 502", async () => {
   const kv = fakeKv();
   const env = { ...baseEnv, RATE_LIMIT: kv };
@@ -485,6 +537,28 @@ test("deduplicates retried noteId after 200 but allows retry after 502", async (
   const duplicate = await post(notePayload({ id: "dedup-1" }), env);
   assert.deepEqual(await duplicate.json(), { ok: true, ignored: true, reason: "duplicate-note" });
   assert.equal(calls.length, 2);
+});
+
+test("deduplicates concurrent requests for the same noteId", async () => {
+  const kv = fakeKv();
+  const env = { ...baseEnv, RATE_LIMIT: kv };
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    return new Response("ok", { status: 200 });
+  };
+
+  const [r1, r2] = await Promise.all([
+    post(notePayload({ id: "conc-1" }), env),
+    post(notePayload({ id: "conc-1" }), env),
+  ]);
+  const bodies = await Promise.all([r1.json(), r2.json()]);
+  assert.equal(calls.filter((c) => c.url === env.GROKBOT_WEBHOOK_URL).length, 1);
+  assert.equal(bodies.filter((b) => b.forwarded === true).length, 1);
+  assert.deepEqual(
+    bodies.find((b) => b.ignored === true),
+    { ok: true, ignored: true, reason: "duplicate-note" },
+  );
 });
 
 test("takeDailySlot increments per JST day", async () => {
@@ -517,6 +591,7 @@ test("config fails loudly on missing vars and placeholder owner", () => {
 test("config normalizes MISSKEY_HOST and validates webhook URLs", async () => {
   for (const host of [
     "misskey.example.com",
+    "misskey.example.com/",
     "https://Misskey.Example.com/",
     "  https://Misskey.Example.com/  ",
   ]) {
@@ -525,18 +600,28 @@ test("config normalizes MISSKEY_HOST and validates webhook URLs", async () => {
     const res = await post(notePayload(), { ...baseEnv, MISSKEY_HOST: host });
     assert.equal(res.status, 200);
   }
+  assert.equal(config({ ...baseEnv, MISSKEY_HOST: "localhost:3000" }).misskey, "https://localhost:3000");
 
   assert.equal(
     (await post(notePayload({ server: "misskey.example.com" }))).status,
     403,
   );
   assert.throws(() => config({ ...baseEnv, MISSKEY_HOST: "ftp://misskey.example.com" }), /invalid misskey host/);
+  assert.throws(() => config({ ...baseEnv, MISSKEY_HOST: "https:/misskey.example.com" }), /invalid misskey host/);
+  assert.throws(
+    () => config({ ...baseEnv, MISSKEY_HOST: "https://misskey.example.com/subpath" }),
+    /invalid misskey host/,
+  );
   assert.throws(
     () => config({ ...baseEnv, MISSKEY_HOST: "https://user:pass@misskey.example.com" }),
     /invalid misskey host/,
   );
   assert.throws(
     () => config({ ...baseEnv, GROKBOT_WEBHOOK_URL: "ftp://grokbot.example.com/webhook" }),
+    /invalid GROKBOT_WEBHOOK_URL/,
+  );
+  assert.throws(
+    () => config({ ...baseEnv, GROKBOT_WEBHOOK_URL: "https://user:pass@grokbot.example.com/webhook" }),
     /invalid GROKBOT_WEBHOOK_URL/,
   );
   assert.throws(

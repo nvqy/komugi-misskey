@@ -13,7 +13,6 @@ MISSKEY_HOST = "https://misskey.example.com"
 MISSKEY_OWNER_USER_ID = "owner_user_id"
 # ID を設定している場合は USERNAME は無視されます。ID のみ使うなら行ごとコメントアウト推奨。
 # MISSKEY_OWNER_USERNAME = "owner_user"
-# ボットアカウントを変更する場合は MISSKEY_BOT_USER_ID と MISSKEY_BOT_USERNAME を実アカウントに合わせる
 MISSKEY_BOT_USER_ID = "bot_user_id"
 MISSKEY_BOT_USERNAME = "komugi"
 ALLOW_MUTUAL_FOLLOWS = "false"
