@@ -9,6 +9,7 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 UA = "komugi-misskey-cli/1.0"
@@ -32,9 +33,10 @@ def token():
 
 
 class ApiError(SystemExit):
-    def __init__(self, message, status=None):
+    def __init__(self, message, status=None, code=None):
         super().__init__(message)
         self.status = status
+        self.code = code
 
 
 def _send(req, retries=3):
@@ -44,18 +46,25 @@ def _send(req, retries=3):
                 body = r.read()
                 return json.loads(body) if body else None
         except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", "replace")
+            try:
+                body = e.read().decode("utf-8", "replace")
+            finally:
+                e.close()
             if e.code == 429 and i < retries - 1:
                 time.sleep(2 ** (i + 1))
                 continue
+            err_code = None
             try:
                 parsed = json.loads(body)
                 err = parsed.get("error", body) if isinstance(parsed, dict) else body[:500]
+                if isinstance(err, dict):
+                    err_code = err.get("code")
             except ValueError:
                 err = body[:500]
             raise ApiError(
                 f"HTTP {e.code} {req.full_url}: {json.dumps(err, ensure_ascii=False)}",
                 status=e.code,
+                code=err_code,
             )
         except (urllib.error.URLError, TimeoutError) as e:
             if i < retries - 1:
@@ -96,10 +105,20 @@ def api(endpoint, params=None, auth=True):
 
 
 def resolve_user(acct):
-    u, _, h = acct.lstrip("@").partition("@")
+    s = (acct or "").strip()
+    if s.startswith("@"):
+        s = s[1:]
+    u, sep, h = s.partition("@")
+    u = u.strip()
+    h = h.strip()
+    if not u or (sep and (not h or "@" in h)):
+        sys.exit(f"error: invalid user acct: {acct!r}")
     p = {"username": u}
     if h:
-        p["host"] = h
+        parsed = urllib.parse.urlsplit(host())
+        local_hosts = {x.lower() for x in (parsed.hostname, parsed.netloc) if x}
+        if h.lower() not in local_hosts:
+            p["host"] = h
     return api("users/show", p)
 
 
@@ -109,12 +128,81 @@ def fmt_user_acct(user):
     return "@" + user.get("username", "?") + ("@" + user["host"] if user.get("host") else "")
 
 
+def note_file_count(n):
+    files = n.get("files")
+    if isinstance(files, list) and files:
+        return len(files)
+    file_ids = n.get("fileIds")
+    if isinstance(file_ids, list) and file_ids:
+        return len(file_ids)
+    fc = n.get("fileCount")
+    if isinstance(fc, int) and not isinstance(fc, bool):
+        return fc
+    return 0
+
+
+def note_has_poll(n):
+    poll = n.get("poll")
+    if poll is not None and poll is not False:
+        return True
+    return n.get("hasPoll") is True
+
+
+def fmt_note_scope(n):
+    tags = []
+    vis = n.get("visibility")
+    if vis and vis != "public":
+        tags.append(f"[{vis}]")
+    if n.get("localOnly") is True:
+        tags.append("[local]")
+    return " ".join(tags)
+
+
+def fmt_note_content(n, include_scope=True):
+    parts = []
+    if include_scope:
+        scope = fmt_note_scope(n)
+        if scope:
+            parts.append(scope)
+    cw = n.get("cw")
+    if cw:
+        parts.append(f"[CW: {cw}]")
+    text = n.get("text") or ""
+    if text:
+        parts.append(text)
+    fcount = note_file_count(n)
+    if fcount > 0:
+        parts.append(f"[files: {fcount}]")
+    if note_has_poll(n):
+        parts.append("[poll]")
+    return " ".join(parts)
+
+
+def fmt_embedded_note(rn, prefix):
+    rn_user = rn.get("user")
+    if not rn_user and rn.get("username"):
+        rn_user = {"username": rn.get("username"), "host": rn.get("host")}
+    rn_acct = fmt_user_acct(rn_user)
+    rn_body = fmt_note_content(rn)
+    head = f"{prefix} {rn_acct}:" if rn_acct else f"{prefix}:"
+    return f"{head} {rn_body}" if rn_body else head
+
+
 def fmt_note(n):
     acct = fmt_user_acct(n.get("user", {}))
-    text = n.get("text") or ""
-    if n.get("renote") and not text:
-        text = "RN: " + (n["renote"].get("text") or "")
-    return f"{n['id']} {n.get('createdAt', '')[:19]} {acct}: {text}"
+    rn = n.get("renote")
+    has_rn = isinstance(rn, dict)
+    has_own = bool((n.get("text") or "") or n.get("cw") or note_file_count(n) > 0 or note_has_poll(n))
+    if has_rn and not has_own:
+        scope = fmt_note_scope(n)
+        rn_str = fmt_embedded_note(rn, "RN")
+        body = f"{scope} {rn_str}" if scope else rn_str
+    else:
+        body = fmt_note_content(n)
+        if has_rn:
+            qt_str = fmt_embedded_note(rn, "QT")
+            body = f"{body} | {qt_str}" if body else qt_str
+    return f"{n['id']} {n.get('createdAt', '')[:19]} {acct}: {body}"
 
 
 def cap_visibility(requested, parent_visibility):
@@ -135,6 +223,21 @@ def out(obj, raw):
 
 def dm_allowed():
     return os.environ.get("ALLOW_DM") == "true"
+
+
+def cmd_react(note_id, reaction):
+    nid = (note_id or "").strip()
+    rx = (reaction or "").strip()
+    if not nid or not rx:
+        sys.exit("error: react requires note_id and reaction")
+    return api("notes/reactions/create", {"noteId": nid, "reaction": rx}) or {"ok": True}
+
+
+def cmd_unreact(note_id):
+    nid = (note_id or "").strip()
+    if not nid:
+        sys.exit("error: unreact requires note_id")
+    return api("notes/reactions/delete", {"noteId": nid}) or {"ok": True, "noteId": nid}
 
 
 def cmd_thread(note_id, raw):
@@ -173,10 +276,14 @@ def main():
     n.add_argument("--reply-to", dest="reply_to")
     n.add_argument("--visibility", default="public", choices=list(VISIBILITY_LEVELS))
     n.add_argument("--cw")
+    n.add_argument("--local-only", dest="local_only", action="store_true", help="do not federate")
 
-    r = s.add_parser("react")
+    r = s.add_parser("react", help="add a reaction to a note")
     r.add_argument("note_id")
     r.add_argument("reaction")
+
+    ur = s.add_parser("unreact", help="remove reaction from a note")
+    ur.add_argument("note_id")
 
     th = s.add_parser("thread", help="show conversation context and replies")
     th.add_argument("note_id")
@@ -209,6 +316,8 @@ def main():
         prm["text"] = sys.stdin.read() if o.text == "-" else o.text
         if o.cw:
             prm["cw"] = o.cw
+        if o.local_only:
+            prm["localOnly"] = True
         if o.reply_to:
             parent = api("notes/show", {"noteId": o.reply_to})
             parent_vis = parent.get("visibility", "public")
@@ -218,11 +327,17 @@ def main():
             prm["visibility"] = cap_visibility(o.visibility, parent_vis)
             if prm["visibility"] == "specified":
                 prm["visibleUserIds"] = specified_visible_users(parent)
+            if parent.get("localOnly") is True:
+                prm["localOnly"] = True
+            if o.cw is None and parent.get("cw"):
+                prm["cw"] = parent["cw"]
         res = api("notes/create", prm)["createdNote"]
         if not o.raw:
             res = {"id": res["id"], "url": f"{host()}/notes/{res['id']}", "visibility": res.get("visibility")}
     elif o.cmd == "react":
-        res = api("notes/reactions/create", {"noteId": o.note_id, "reaction": o.reaction}) or {"ok": True}
+        res = cmd_react(o.note_id, o.reaction)
+    elif o.cmd == "unreact":
+        res = cmd_unreact(o.note_id)
     elif o.cmd == "thread":
         res = cmd_thread(o.note_id, o.raw)
         if not o.raw:
