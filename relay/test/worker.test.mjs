@@ -47,6 +47,34 @@ function fakeKv() {
   };
 }
 
+function throttledKv(getNow) {
+  const inner = fakeKv();
+  const lastWriteMs = new Map();
+  return {
+    get: (key, type) => inner.get(key, type),
+    async put(key, value) {
+      const now = getNow();
+      const prev = lastWriteMs.get(key);
+      if (prev != null && now - prev < 1000) {
+        throw new Error("429 Too Many Requests: 1 write per second");
+      }
+      lastWriteMs.set(key, now);
+      return inner.put(key, value);
+    },
+    async delete(key) {
+      const now = getNow();
+      const prev = lastWriteMs.get(key);
+      if (prev != null && now - prev < 1000) {
+        throw new Error("429 Too Many Requests: 1 write per second");
+      }
+      lastWriteMs.set(key, now);
+      return inner.delete(key);
+    },
+    _data: inner._data,
+    _lastWriteMs: lastWriteMs,
+  };
+}
+
 beforeEach(() => {
   calls = [];
   grokStatus = 200;
@@ -494,32 +522,11 @@ test("upstream 502 does not consume mutual follower daily slot", async () => {
 test("fast 502 followed by immediate retry stays under KV 1-write-per-second limit", async () => {
   let currentNow = Date.parse("2026-12-27T10:00:00.000Z");
   const nowMock = mock.method(Date, "now", () => currentNow);
-  const inner = fakeKv();
-  const lastWriteMs = new Map();
-  const strictKv = {
-    get: (key, type) => inner.get(key, type),
-    async put(key, value) {
-      const prev = lastWriteMs.get(key);
-      if (prev != null && currentNow - prev < 1000) {
-        throw new Error("429 Too Many Requests: 1 write per second");
-      }
-      lastWriteMs.set(key, currentNow);
-      return inner.put(key, value);
-    },
-    async delete(key) {
-      const prev = lastWriteMs.get(key);
-      if (prev != null && currentNow - prev < 1000) {
-        throw new Error("429 Too Many Requests: 1 write per second");
-      }
-      lastWriteMs.set(key, currentNow);
-      return inner.delete(key);
-    },
-    _data: inner._data,
-  };
+  const strictKv = throttledKv(() => currentNow);
 
   try {
     const rateKey = dailyRateKey(stranger.id, currentNow);
-    inner._data.set(rateKey, "9");
+    strictKv._data.set(rateKey, "9");
     const env = {
       ...baseEnv,
       ALLOW_MUTUAL_FOLLOWS: "true",
@@ -530,17 +537,96 @@ test("fast 502 followed by immediate retry stays under KV 1-write-per-second lim
     grokStatus = 502;
     const failed = await post(notePayload({ user: stranger, id: "kv-429-retry" }), env);
     assert.equal(failed.status, 502);
-    assert.equal(inner._data.get(rateKey), "9");
-    assert.equal(inner._data.get("seen-note:kv-429-retry"), undefined);
-    assert.equal(lastWriteMs.size, 0);
+    assert.equal(strictKv._data.get(rateKey), "9");
+    assert.equal(strictKv._data.get("seen-note:kv-429-retry"), undefined);
+    assert.equal(strictKv._lastWriteMs.size, 0);
 
     currentNow += 50;
     grokStatus = 200;
     const retried = await post(notePayload({ user: stranger, id: "kv-429-retry" }), env);
     assert.equal(retried.status, 200);
     assert.deepEqual(await retried.json(), { ok: true, forwarded: true, upstreamStatus: 200 });
-    assert.equal(inner._data.get(rateKey), "10");
-    assert.equal(inner._data.get("seen-note:kv-429-retry"), "1");
+    assert.equal(strictKv._data.get(rateKey), "10");
+    assert.equal(strictKv._data.get("seen-note:kv-429-retry"), "1");
+  } finally {
+    nowMock.mock.restore();
+  }
+});
+
+test("consecutive 2xx requests throttled by KV still enforce daily limit", async () => {
+  let currentNow = Date.parse("2026-12-27T10:00:00.000Z");
+  const nowMock = mock.method(Date, "now", () => currentNow);
+  const strictKv = throttledKv(() => currentNow);
+  const burstUser = { id: "burst-user", username: "burst", host: null, isBot: false };
+
+  try {
+    const rateKey = dailyRateKey(burstUser.id, currentNow);
+    strictKv._data.set(rateKey, "8");
+    const env = {
+      ...baseEnv,
+      ALLOW_MUTUAL_FOLLOWS: "true",
+      MISSKEY_TOKEN: "ms-token",
+      RATE_LIMIT: strictKv,
+    };
+
+    const first = await post(notePayload({ user: burstUser, id: "burst-1" }), env);
+    assert.equal(first.status, 200);
+    assert.deepEqual(await first.json(), { ok: true, forwarded: true, upstreamStatus: 200 });
+    assert.equal(strictKv._data.get(rateKey), "9");
+
+    currentNow += 50;
+    const second = await post(notePayload({ user: burstUser, id: "burst-2" }), env);
+    assert.equal(second.status, 200);
+    assert.deepEqual(await second.json(), { ok: true, forwarded: true, upstreamStatus: 200 });
+    assert.equal(strictKv._data.get(rateKey), "9");
+    assert.equal(await hasDailySlot(strictKv, burstUser.id, currentNow), false);
+
+    currentNow += 1050;
+    const third = await post(notePayload({ user: burstUser, id: "burst-3" }), env);
+    assert.equal(third.status, 200);
+    assert.deepEqual(await third.json(), { ok: true, ignored: true, reason: "rate-limited" });
+    assert.equal(calls.filter((c) => c.url === env.GROKBOT_WEBHOOK_URL).length, 2);
+  } finally {
+    nowMock.mock.restore();
+  }
+});
+
+test("throttled 2xx quota commit flushes to KV on the next successful write", async () => {
+  let currentNow = Date.parse("2026-12-27T10:00:00.000Z");
+  const nowMock = mock.method(Date, "now", () => currentNow);
+  const strictKv = throttledKv(() => currentNow);
+  const flushUser = { id: "flush-user", username: "flush", host: null, isBot: false };
+
+  try {
+    const rateKey = dailyRateKey(flushUser.id, currentNow);
+    strictKv._data.set(rateKey, "7");
+    const env = {
+      ...baseEnv,
+      ALLOW_MUTUAL_FOLLOWS: "true",
+      MISSKEY_TOKEN: "ms-token",
+      RATE_LIMIT: strictKv,
+    };
+
+    const first = await post(notePayload({ user: flushUser, id: "flush-1" }), env);
+    assert.equal(first.status, 200);
+    assert.equal(strictKv._data.get(rateKey), "8");
+
+    currentNow += 50;
+    const second = await post(notePayload({ user: flushUser, id: "flush-2" }), env);
+    assert.equal(second.status, 200);
+    assert.equal(strictKv._data.get(rateKey), "8");
+
+    currentNow += 1050;
+    const third = await post(notePayload({ user: flushUser, id: "flush-3" }), env);
+    assert.equal(third.status, 200);
+    assert.deepEqual(await third.json(), { ok: true, forwarded: true, upstreamStatus: 200 });
+    assert.equal(strictKv._data.get(rateKey), "10");
+
+    currentNow += 1100;
+    const fourth = await post(notePayload({ user: flushUser, id: "flush-4" }), env);
+    assert.equal(fourth.status, 200);
+    assert.deepEqual(await fourth.json(), { ok: true, ignored: true, reason: "rate-limited" });
+    assert.equal(calls.filter((c) => c.url === env.GROKBOT_WEBHOOK_URL).length, 3);
   } finally {
     nowMock.mock.restore();
   }
