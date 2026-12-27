@@ -122,10 +122,18 @@ def resolve_user(acct):
     return api("users/show", p)
 
 
+def inline_text(s):
+    if not s:
+        return ""
+    return str(s).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n")
+
+
 def fmt_user_acct(user):
     if not user:
         return ""
-    return "@" + user.get("username", "?") + ("@" + user["host"] if user.get("host") else "")
+    username = inline_text(user.get("username", "?"))
+    host_val = inline_text(user["host"]) if user.get("host") else ""
+    return "@" + username + ("@" + host_val if host_val else "")
 
 
 def note_file_count(n):
@@ -166,10 +174,10 @@ def fmt_note_content(n, include_scope=True):
             parts.append(scope)
     cw = n.get("cw")
     if cw:
-        parts.append(f"[CW: {cw}]")
+        parts.append(f"[CW: {inline_text(cw)}]")
     text = n.get("text") or ""
     if text:
-        parts.append(text)
+        parts.append(inline_text(text))
     fcount = note_file_count(n)
     if fcount > 0:
         parts.append(f"[files: {fcount}]")
@@ -223,6 +231,10 @@ def out(obj, raw):
 
 def dm_allowed():
     return os.environ.get("ALLOW_DM") == "true"
+
+
+def follow_allowed():
+    return os.environ.get("ALLOW_FOLLOW") == "true"
 
 
 def cmd_react(note_id, reaction):
@@ -348,9 +360,11 @@ def main():
         res = api("i/notifications", {"limit": o.n})
         if not o.raw:
             for x in res:
+                created = (x.get("createdAt") or "")[:19]
+                ntype = inline_text(x.get("type") or "")
                 who = fmt_user_acct(x.get("user"))
-                txt = (x.get("note") or {}).get("text") or ""
-                print(f"{x['createdAt'][:19]} {x['type']} {who} {txt[:80]}")
+                txt = inline_text(((x.get("note") or {}).get("text") or "")[:80])
+                print(f"{created} {ntype} {who} {txt}")
             return
     elif o.cmd == "tl":
         res = api("notes/timeline", {"limit": o.n})
@@ -372,9 +386,13 @@ def main():
             )
             res = notes
     elif o.cmd == "follow":
+        if not follow_allowed():
+            sys.exit("refused: follow/unfollow disabled; set ALLOW_FOLLOW=true in Vault to allow")
         uid = resolve_user(o.acct)["id"]
         res = api("following/create", {"userId": uid}) or {"ok": True, "user": o.acct}
     elif o.cmd == "unfollow":
+        if not follow_allowed():
+            sys.exit("refused: follow/unfollow disabled; set ALLOW_FOLLOW=true in Vault to allow")
         uid = resolve_user(o.acct)["id"]
         res = api("following/delete", {"userId": uid}) or {"ok": True, "user": o.acct}
     else:
