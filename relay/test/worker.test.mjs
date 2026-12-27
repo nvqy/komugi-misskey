@@ -899,6 +899,85 @@ test("overlapping same-noteId deliveries across separate worker instances dedupl
   }
 });
 
+test("same-second 429 write collision on note-claim deduplicates across separate worker instances", async () => {
+  let currentNow = Date.parse("2026-12-27T10:00:00.000Z");
+  const nowMock = mock.method(Date, "now", () => currentNow);
+  const strictKv = throttledKv(() => currentNow);
+  const raceUser = { id: "race-429-user", username: "race429", host: null, isBot: false };
+  const targetClaimKey = "note-claim:same:1";
+
+  let emptyReads = 0;
+  let releaseBothReads;
+  const bothReadEmpty = new Promise((resolve) => {
+    releaseBothReads = resolve;
+  });
+  let putCount = 0;
+  let releaseFirstPut;
+  const firstPutDone = new Promise((resolve) => {
+    releaseFirstPut = resolve;
+  });
+
+  const racingKv = {
+    async get(key, type) {
+      const value = await strictKv.get(key, type);
+      if (key === targetClaimKey && value == null && emptyReads < 2) {
+        emptyReads += 1;
+        if (emptyReads === 2) releaseBothReads();
+        await bothReadEmpty;
+      }
+      return value;
+    },
+    async put(key, value) {
+      if (key === targetClaimKey) {
+        putCount += 1;
+        if (putCount === 1) {
+          await strictKv.put(key, value);
+          releaseFirstPut();
+          return;
+        }
+        await firstPutDone;
+        currentNow += 50;
+        return strictKv.put(key, value);
+      }
+      return strictKv.put(key, value);
+    },
+    delete: (key) => strictKv.delete(key),
+  };
+
+  const env = {
+    ...baseEnv,
+    ALLOW_MUTUAL_FOLLOWS: "true",
+    MISSKEY_TOKEN: "ms-token",
+    RATE_LIMIT: racingKv,
+  };
+
+  try {
+    const workerA = (await import("../src/worker.js?race-429-a")).default;
+    const workerB = (await import("../src/worker.js?race-429-b")).default;
+    const makeReq = () =>
+      new Request("https://relay.example.com/", {
+        method: "POST",
+        headers: { "X-Misskey-Hook-Secret": "hook-secret", "Content-Type": "application/json" },
+        body: notePayload({ user: raceUser, id: "same" }),
+      });
+
+    const [resA, resB] = await Promise.all([
+      workerA.fetch(makeReq(), env, { waitUntil() {} }),
+      workerB.fetch(makeReq(), env, { waitUntil() {} }),
+    ]);
+    assert.equal(resA.status, 200);
+    assert.equal(resB.status, 200);
+    assert.deepEqual(await resA.json(), { ok: true, forwarded: true, upstreamStatus: 200 });
+    assert.deepEqual(await resB.json(), { ok: true, ignored: true, reason: "duplicate-note" });
+    assert.equal(calls.filter((c) => c.url === env.GROKBOT_WEBHOOK_URL).length, 1);
+    const quotaClaims = [...strictKv._data.keys()].filter((k) => k.startsWith("quota-claim:"));
+    assert.equal(quotaClaims.length, 1);
+    assert.equal(strictKv._data.get(dailyRateKey(raceUser.id, currentNow)), "1");
+  } finally {
+    nowMock.mock.restore();
+  }
+});
+
 test("takeDailySlot increments per JST day", async () => {
   const kv = fakeKv();
   const now = Date.parse("2026-12-20T15:00:00.000Z");

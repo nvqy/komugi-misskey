@@ -372,51 +372,67 @@ async function reserveDailySlot(storage, userId, now = Date.now()) {
   const key = dailyRateKey(userId, now);
   return withKeyLock(dailyRateLocks, key, async () => {
     try {
-      const state = await inspectQuota(storage, key);
-      if (state.active >= DAILY_LIMIT || state.nextSeq > MAX_QUOTA_CLAIMS) return null;
-      if (!state.initialized) {
-        await storage.put(`${QUOTA_BASE_PREFIX}${key}`, String(state.base), {
-          expirationTtl: 86_400,
-        });
-      }
-      const attemptId = crypto.randomUUID();
-      await storage.put(`${QUOTA_CLAIM_PREFIX}${key}:${state.nextSeq}`, attemptId, {
-        expirationTtl: 86_400,
-      });
-      let settled = false;
-      return {
-        key,
-        async settle(commit) {
-          if (settled) return;
-          settled = true;
-          await withKeyLock(dailyRateLocks, key, async () => {
-            if (commit === true) {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const state = await inspectQuota(storage, key);
+        if (state.active >= DAILY_LIMIT || state.nextSeq > MAX_QUOTA_CLAIMS) return null;
+        if (!state.initialized) {
+          const baseKey = `${QUOTA_BASE_PREFIX}${key}`;
+          try {
+            await storage.put(baseKey, String(state.base), { expirationTtl: 86_400 });
+          } catch (e) {
+            if ((await storage.get(baseKey)) == null) {
+              console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
+              return null;
+            }
+          }
+        }
+        const attemptId = crypto.randomUUID();
+        const claimKey = `${QUOTA_CLAIM_PREFIX}${key}:${state.nextSeq}`;
+        try {
+          await storage.put(claimKey, attemptId, { expirationTtl: 86_400 });
+        } catch (e) {
+          if ((await storage.get(claimKey)) != null) {
+            continue;
+          }
+          console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
+          return null;
+        }
+        let settled = false;
+        return {
+          key,
+          async settle(commit) {
+            if (settled) return;
+            settled = true;
+            await withKeyLock(dailyRateLocks, key, async () => {
+              if (commit === true) {
+                try {
+                  await storage.put(`${QUOTA_DONE_PREFIX}${key}:${attemptId}`, "1", {
+                    expirationTtl: 86_400,
+                  });
+                } catch (e) {
+                  console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
+                  return;
+                }
+                try {
+                  const after = await inspectQuota(storage, key);
+                  await storage.put(key, String(after.committed), { expirationTtl: 86_400 });
+                } catch (e) {
+                  console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
+                }
+                return;
+              }
               try {
-                await storage.put(`${QUOTA_DONE_PREFIX}${key}:${attemptId}`, "1", {
+                await storage.put(`${QUOTA_CANCEL_PREFIX}${key}:${attemptId}`, "1", {
                   expirationTtl: 86_400,
                 });
               } catch (e) {
                 console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
-                return;
               }
-              try {
-                const after = await inspectQuota(storage, key);
-                await storage.put(key, String(after.committed), { expirationTtl: 86_400 });
-              } catch (e) {
-                console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
-              }
-              return;
-            }
-            try {
-              await storage.put(`${QUOTA_CANCEL_PREFIX}${key}:${attemptId}`, "1", {
-                expirationTtl: 86_400,
-              });
-            } catch (e) {
-              console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
-            }
-          });
-        },
-      };
+            });
+          },
+        };
+      }
+      return null;
     } catch (e) {
       console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
       return null;
@@ -445,7 +461,26 @@ async function claimNote(storage, noteId) {
       const existingId = await storage.get(claimKey);
       if (!existingId) {
         const attemptId = crypto.randomUUID();
-        await storage.put(claimKey, attemptId, { expirationTtl: SEEN_NOTE_TTL_SECONDS });
+        try {
+          await storage.put(claimKey, attemptId, { expirationTtl: SEEN_NOTE_TTL_SECONDS });
+        } catch (e) {
+          let winner;
+          try {
+            winner = await storage.get(claimKey);
+          } catch (readErr) {
+            console.warn(JSON.stringify({ error: "dedup-storage-write", detail: String(readErr) }));
+            return { ok: true, async settle() {} };
+          }
+          if (winner) {
+            const cancelled = await storage.get(`${NOTE_CANCEL_PREFIX}${noteId}:${winner}`);
+            if (!cancelled) {
+              return { ok: false };
+            }
+            continue;
+          }
+          console.warn(JSON.stringify({ error: "dedup-storage-write", detail: String(e) }));
+          return { ok: true, async settle() {} };
+        }
         let settled = false;
         return {
           ok: true,
