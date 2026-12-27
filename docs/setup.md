@@ -44,7 +44,7 @@ npx wrangler deploy
 | `ALLOW_MUTUAL_FOLLOWS` | `"true"` で相互フォローのみ追加許可（オフ推奨） |
 | `ENABLE_ACK_REACTION` | `"true"` で受信ノートに 👀（要 `MISSKEY_TOKEN`） |
 
-`wrangler.toml` の KV バインディング `RATE_LIMIT` を有効化すると、相互フォローの日次上限（10件/ユーザー/JST日。転送前に枠を確保し、転送先が失敗したときは返却）を適用し、同一 `noteId` の重複配信を KV で 5 分間ベストエフォート抑制します（同一 isolate 内の同時重複抑制と併用）。
+`wrangler.toml` の KV バインディング `RATE_LIMIT` を有効化すると、相互フォローの日次上限（10件/ユーザー/JST日。転送前に KV で枠を確保し、転送先が失敗したときは返却）と、同一 `noteId` の 5 分間の重複配信抑制（同一 isolate 内の同時重複抑制と併用）が有効になります。いずれも単一の KV ビューや同一 isolate 内では厳密に調整されますが、離れたリージョン間では Cloudflare KV の結果整合性の範囲で動作します。
 
 ## 3. Grok Bot Webhook Routine
 
@@ -52,6 +52,8 @@ npx wrangler deploy
 2. `relay/wrangler.toml` の `GROKBOT_WEBHOOK_URL` に Routine URL を設定。
 3. `routine/webhook-prompt.md` の本文を Routine プロンプトに貼り付け。
 4. リポジトリをボットの作業環境にクローン（または依存パスを設定）。
+
+既存の環境を更新する場合は、更新した Worker（`relay/`）と `cli/mk.py` を先にデプロイしてから、`routine/webhook-prompt.md` を `isOwner: true` 必須版へ切り替えてください。
 
 ## 4. Grok Bot Vault（Shell 用 CLI）
 
