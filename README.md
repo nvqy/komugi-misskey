@@ -1,2 +1,51 @@
 # komugi-misskey
-Grok Bot が Misskey アカウントを運用するための最小構成（Cloudflare Worker Webhook リレー・CLI・Routine 設定）
+
+[Grok Bot](https://cursor.com) が Misskey アカウント（例: **komugi**）を運用するための最小構成です。
+
+- **`relay/`** — Cloudflare Worker: Misskey Webhook → Grok Bot Webhook Routine
+- **`cli/`** — Python 3 標準ライブラリのみの Misskey API CLI
+- **`routine/`** — Grok Bot Routine 用プロンプト雛形
+- **`social/`** — ペルソナ / 運用ルールの雛形
+
+## 由来・ライセンス
+
+本リポジトリは MIT ライセンスの [lqvp/mugi-misskey](https://github.com/lqvp/mugi-misskey)（`_archive/` の relay / harness）を、Grok Bot 向けに再構成したものです。
+
+- ライセンス: [LICENSE](./LICENSE)（元著作権表示 + `Copyright (c) 2026 AliceSaikawa` を保持）
+- DSH ランタイム・プラグインは **含みません**（Webhook + Shell CLI のみ）
+
+## クイックスタート
+
+詳細は [docs/setup.md](./docs/setup.md)。
+
+```bash
+# Worker テスト
+cd relay && npm test
+
+# CLI テスト
+python3 -m unittest discover -s cli/test -v
+
+# CLI 例（要 MISSKEY_HOST / MISSKEY_TOKEN）
+python3 cli/mk.py me
+python3 cli/mk.py note "こんにちは" --reply-to <noteId>
+```
+
+## 設計メモ
+
+| 項目 | 挙動 |
+|------|------|
+| デフォルト | **オーナーのみ**（`MISSKEY_OWNER_USER_ID` / `MISSKEY_OWNER_USERNAME`）が Grok Bot を起動 |
+| 相互フォロー | `ALLOW_MUTUAL_FOLLOWS=true` で任意オプトイン（要 `MISSKEY_TOKEN`、KV で日次上限可） |
+| フィルタ | ボット自身・`isBot` アカウントは無視 |
+| 無視時応答 | HTTP 200 `{ ok, ignored, reason }`（Misskey の再送を防ぐ） |
+| Grok Bot 転送 | 正規化 JSON + `Authorization: Bearer <GROKBOT_WEBHOOK_SECRET>` |
+
+## ドキュメント
+
+- [セットアップ](./docs/setup.md)
+- [Webhook Routine プロンプト](./routine/webhook-prompt.md)
+- [PLAYBOOK 雛形](./social/PLAYBOOK.example.md)
+
+## 公開リポジトリでの注意
+
+ドキュメント・例は `misskey.example.com` / `komugi` / `owner_user` などの **ダミー** のみを使用してください。実ホスト名・ユーザー ID・トークン・Webhook URL はコミットしないでください。

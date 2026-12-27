@@ -1,0 +1,210 @@
+import importlib.util
+import io
+import json
+import pathlib
+import unittest
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location(
+    "mk", pathlib.Path(__file__).parent.parent / "mk.py"
+)
+mk = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mk)
+
+
+class EnvGuards(unittest.TestCase):
+    def test_missing_token_exits(self):
+        env = mk.os.environ
+        saved_host = env.pop("MISSKEY_HOST", None)
+        saved_token = env.pop("MISSKEY_TOKEN", None)
+        env["MISSKEY_HOST"] = "https://misskey.example.com"
+        try:
+            env.pop("MISSKEY_TOKEN", None)
+            with self.assertRaises(SystemExit):
+                mk.token()
+        finally:
+            if saved_host is None:
+                env.pop("MISSKEY_HOST", None)
+            else:
+                env["MISSKEY_HOST"] = saved_host
+            if saved_token is not None:
+                env["MISSKEY_TOKEN"] = saved_token
+
+    def test_missing_host_exits(self):
+        env = mk.os.environ
+        saved = env.pop("MISSKEY_HOST", None)
+        try:
+            with self.assertRaises(SystemExit):
+                mk.host()
+        finally:
+            if saved is not None:
+                env["MISSKEY_HOST"] = saved
+
+
+class TimelineGuard(unittest.TestCase):
+    def test_non_home_timeline_refused(self):
+        with self.assertRaises(SystemExit):
+            mk.api("notes/local-timeline", auth=False)
+        with self.assertRaises(SystemExit):
+            mk.api("notes/global-timeline", auth=False)
+
+    def test_home_timeline_ok(self):
+        with patch.dict(mk.os.environ, {"MISSKEY_TOKEN": "t", "MISSKEY_HOST": "https://misskey.example.com"}):
+            with patch.object(mk, "_send", return_value=[]) as send:
+                mk.api("notes/timeline", {"limit": 5})
+                send.assert_called_once()
+
+
+class Visibility(unittest.TestCase):
+    def test_cap_visibility_never_broadens_parent(self):
+        self.assertEqual(mk.cap_visibility("public", "followers"), "followers")
+        self.assertEqual(mk.cap_visibility("home", "home"), "home")
+        self.assertEqual(mk.cap_visibility("public", "specified"), "specified")
+
+
+class NoteSafety(unittest.TestCase):
+    def test_specified_visibility_refused(self):
+        env = mk.os.environ
+        saved = env.pop("ALLOW_DM", None)
+        try:
+            with patch("sys.argv", ["mk.py", "note", "secret", "--visibility", "specified"]):
+                with self.assertRaises(SystemExit) as err:
+                    mk.main()
+                self.assertIn("refused", str(err.exception))
+        finally:
+            if saved is not None:
+                env["ALLOW_DM"] = saved
+
+    def test_specified_allowed_with_env_only(self):
+        with patch.dict(mk.os.environ, {"ALLOW_DM": "true", "MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "t"}):
+            with patch.object(mk, "api", return_value={"createdNote": {"id": "n1", "visibility": "specified"}}) as api:
+                with patch("sys.argv", ["mk.py", "--raw", "note", "hi", "--visibility", "specified"]):
+                    with patch("sys.stdout", new_callable=io.StringIO) as out:
+                        mk.main()
+            api.assert_called_once()
+            body = api.call_args.args[1]
+            self.assertEqual(body["visibility"], "specified")
+
+    def test_reply_inherits_parent_visibility(self):
+        parent = {"id": "p1", "visibility": "followers"}
+        with patch.dict(mk.os.environ, {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "t"}):
+            with patch.object(mk, "api", side_effect=[parent, {"createdNote": {"id": "n1", "visibility": "followers"}}]) as api:
+                with patch("sys.argv", ["mk.py", "--raw", "note", "reply", "--reply-to", "p1"]):
+                    with patch("sys.stdout", new_callable=io.StringIO):
+                        mk.main()
+            create = api.call_args_list[-1].args[1]
+            self.assertEqual(create["visibility"], "followers")
+
+
+class Subcommands(unittest.TestCase):
+    def setUp(self):
+        self.env_patch = patch.dict(
+            mk.os.environ,
+            {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "test-token"},
+        )
+        self.env_patch.start()
+
+    def tearDown(self):
+        self.env_patch.stop()
+
+    def test_me_subcommand(self):
+        with patch.object(mk, "api", return_value={"id": "x", "username": "komugi", "name": "Komugi"}) as api:
+            with patch("sys.argv", ["mk.py", "--raw", "me"]):
+                with patch("sys.stdout", new_callable=io.StringIO) as out:
+                    mk.main()
+            api.assert_called_with("i")
+            data = json.loads(out.getvalue())
+            self.assertEqual(data["username"], "komugi")
+
+    def test_react_subcommand(self):
+        with patch.object(mk, "api", return_value=None) as api:
+            with patch("sys.argv", ["mk.py", "--raw", "react", "note1", "👍"]):
+                with patch("sys.stdout", new_callable=io.StringIO) as out:
+                    mk.main()
+            api.assert_called_with(
+                "notes/reactions/create",
+                {"noteId": "note1", "reaction": "👍"},
+            )
+            self.assertEqual(json.loads(out.getvalue())["ok"], True)
+
+    def test_thread_includes_target_note_and_chronological_ancestors(self):
+        ancestors = [{"id": "root", "createdAt": "2026-01-01", "user": {"username": "owner"}, "text": "root"}]
+        note = {"id": "leaf", "createdAt": "2026-01-02", "user": {"username": "komugi"}, "text": "leaf"}
+        child = {"id": "c1", "createdAt": "2026-01-03", "user": {"username": "alice"}, "text": "reply"}
+        with patch.object(mk, "api", side_effect=[ancestors, note, [child]]) as api:
+            with patch("sys.argv", ["mk.py", "thread", "leaf"]):
+                with patch("sys.stdout", new_callable=io.StringIO) as out:
+                    mk.main()
+        api.assert_any_call("notes/conversation", {"noteId": "leaf", "limit": 30})
+        api.assert_any_call("notes/show", {"noteId": "leaf"})
+        lines = out.getvalue().strip().splitlines()
+        self.assertEqual(lines[0], mk.fmt_note(ancestors[0]))
+        self.assertIn("leaf", lines[1])
+        self.assertIn("reply", lines[2])
+
+    def test_thread_shows_standalone_note_when_no_ancestors(self):
+        note = {"id": "solo", "createdAt": "2026-01-01", "user": {"username": "owner"}, "text": "solo"}
+        with patch.object(mk, "api", side_effect=[[], note, []]):
+            with patch("sys.argv", ["mk.py", "thread", "solo"]):
+                with patch("sys.stdout", new_callable=io.StringIO) as out:
+                    mk.main()
+        self.assertIn("solo", out.getvalue())
+
+    def test_dm_reply_inherits_visible_user_ids(self):
+        parent = {
+            "id": "p1",
+            "visibility": "specified",
+            "visibleUserIds": ["u1"],
+            "user": {"id": "u2", "username": "owner"},
+        }
+        with patch.dict(mk.os.environ, {"ALLOW_DM": "true", "MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "t"}):
+            with patch.object(mk, "api", side_effect=[parent, {"createdNote": {"id": "n1", "visibility": "specified"}}]) as api:
+                with patch("sys.argv", ["mk.py", "--raw", "note", "dm reply", "--reply-to", "p1", "--visibility", "specified"]):
+                    with patch("sys.stdout", new_callable=io.StringIO):
+                        mk.main()
+            create = api.call_args_list[-1].args[1]
+            self.assertEqual(set(create["visibleUserIds"]), {"u1", "u2"})
+
+    def test_notifs_shows_remote_host(self):
+        notifs = [{
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "type": "mention",
+            "user": {"username": "owner_user", "host": "evil.example.com"},
+            "note": {"text": "hello"},
+        }]
+        with patch.object(mk, "api", return_value=notifs):
+            with patch("sys.argv", ["mk.py", "notifs", "-n", "1"]):
+                with patch("sys.stdout", new_callable=io.StringIO) as out:
+                    mk.main()
+        self.assertIn("@owner_user@evil.example.com", out.getvalue())
+
+    def test_user_raw_emits_single_json(self):
+        user = {"id": "u1", "username": "alice", "host": None, "name": "A", "followersCount": 1, "notesCount": 2}
+        notes = [{"id": "n1", "createdAt": "2026-01-01", "user": user, "text": "hi"}]
+        with patch.object(mk, "resolve_user", return_value=user):
+            with patch.object(mk, "api", return_value=notes):
+                with patch("sys.argv", ["mk.py", "--raw", "user", "@alice"]):
+                    with patch("sys.stdout", new_callable=io.StringIO) as out:
+                        mk.main()
+        data = json.loads(out.getvalue())
+        self.assertIn("user", data)
+        self.assertEqual(data["notes"][0]["id"], "n1")
+
+    def test_follow_subcommand(self):
+        with patch.object(mk, "resolve_user", return_value={"id": "uid"}) as resolve:
+            with patch.object(mk, "api", return_value={}) as api:
+                with patch("sys.argv", ["mk.py", "--raw", "follow", "@alice"]):
+                    with patch("sys.stdout", new_callable=io.StringIO):
+                        mk.main()
+        resolve.assert_called_with("@alice")
+        api.assert_called_with("following/create", {"userId": "uid"})
+
+
+class ApiError(unittest.TestCase):
+    def test_http_error_has_status(self):
+        err = mk.ApiError("boom", status=500)
+        self.assertEqual(err.status, 500)
+
+
+if __name__ == "__main__":
+    unittest.main()

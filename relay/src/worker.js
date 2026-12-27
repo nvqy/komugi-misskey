@@ -1,0 +1,371 @@
+// Cloudflare Worker: Misskey webhook -> Grok Bot routine trigger.
+// POST / : verify X-Misskey-Hook-Secret, filter, normalize, forward to GROKBOT_WEBHOOK_URL.
+
+const HOOK_TYPES = new Set(["mention", "reply", "renote", "quote"]);
+const NOTE_HOOK_TYPES = new Set(["mention", "reply", "quote"]);
+const MAX_HOOK_BODY_BYTES = 64 * 1024;
+const DAILY_LIMIT = 10;
+const RATE_PREFIX = "daily-rate:";
+const UA = "komugi-misskey-relay/1.0";
+const PLACEHOLDER_OWNER_IDS = new Set(["", "owner_user_id"]);
+const PLACEHOLDER_OWNER_NAMES = new Set(["", "owner_user"]);
+const PLACEHOLDER_BOT_IDS = new Set(["", "bot_user_id"]);
+const JST_DAY = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Tokyo",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+export function config(env) {
+  const misskey = (env.MISSKEY_HOST || env.MISSKEY_ORIGIN || "").replace(/\/$/, "");
+  for (const [k, v] of [
+    ["GROKBOT_WEBHOOK_URL", env.GROKBOT_WEBHOOK_URL],
+    ["GROKBOT_WEBHOOK_SECRET", env.GROKBOT_WEBHOOK_SECRET],
+    ["MISSKEY_HOOK_SECRET", env.MISSKEY_HOOK_SECRET],
+    ["misskey host", misskey],
+  ]) {
+    if (!v) throw new Error(`missing ${k}`);
+  }
+
+  const ownerUserId = env.MISSKEY_OWNER_USER_ID || "";
+  const ownerUsername = env.MISSKEY_OWNER_USERNAME || "";
+  const hasOwnerId = !PLACEHOLDER_OWNER_IDS.has(ownerUserId);
+  const hasOwnerName = !PLACEHOLDER_OWNER_NAMES.has(ownerUsername);
+  if (!hasOwnerId && !hasOwnerName) {
+    throw new Error("missing owner: set MISSKEY_OWNER_USER_ID or MISSKEY_OWNER_USERNAME");
+  }
+
+  return {
+    grokbUrl: env.GROKBOT_WEBHOOK_URL,
+    grokbSecret: env.GROKBOT_WEBHOOK_SECRET,
+    hookSecret: env.MISSKEY_HOOK_SECRET,
+    misskey,
+    botUserId: PLACEHOLDER_BOT_IDS.has(env.MISSKEY_BOT_USER_ID || "") ? "" : env.MISSKEY_BOT_USER_ID,
+    botUsername: env.MISSKEY_BOT_USERNAME || "",
+    ownerUserId: hasOwnerId ? ownerUserId : "",
+    ownerUsername: hasOwnerId ? "" : ownerUsername,
+    allowMutual: env.ALLOW_MUTUAL_FOLLOWS === "true",
+    allowDm: env.ALLOW_DM === "true",
+    misskeyToken: env.MISSKEY_TOKEN || "",
+    enableAck: env.ENABLE_ACK_REACTION === "true",
+    rateLimit: env.RATE_LIMIT ?? null,
+  };
+}
+
+function bytesEqual(a, b) {
+  const x = new Uint8Array(a);
+  const y = new Uint8Array(b);
+  if (x.length !== y.length) return false;
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  return diff === 0;
+}
+
+export async function secretMatches(provided, expected) {
+  if (!provided || !expected) return false;
+  const encoder = new TextEncoder();
+  const providedHash = await crypto.subtle.digest("SHA-256", encoder.encode(provided));
+  const expectedHash = await crypto.subtle.digest("SHA-256", encoder.encode(expected));
+  if (crypto.subtle.timingSafeEqual) {
+    return crypto.subtle.timingSafeEqual(providedHash, expectedHash);
+  }
+  return bytesEqual(providedHash, expectedHash);
+}
+
+export function isNoteHook(payload) {
+  if (NOTE_HOOK_TYPES.has(payload.type)) return true;
+  const note = payload.body?.note;
+  return (
+    payload.type === "renote" &&
+    note?.renoteId != null &&
+    (note.text != null ||
+      note.cw != null ||
+      note.replyId != null ||
+      note.poll != null ||
+      (note.fileIds?.length ?? 0) > 0)
+  );
+}
+
+export function normalizeNoteEvent(payload, misskeyOrigin) {
+  const note = payload.body?.note ?? {};
+  const user = note.user ?? {};
+  const base = misskeyOrigin.replace(/\/$/, "");
+  return {
+    eventType: payload.type,
+    noteId: note.id ?? null,
+    replyId: note.replyId ?? null,
+    renoteId: note.renoteId ?? null,
+    userId: user.id ?? null,
+    username: user.username ?? null,
+    host: user.host ?? null,
+    visibility: note.visibility ?? null,
+    text: note.text ?? null,
+    cw: note.cw ?? null,
+    url: note.id ? `${base}/notes/${note.id}` : null,
+    createdAt: note.createdAt ?? null,
+  };
+}
+
+export function isOwner(user, cfg) {
+  if (!user?.id) return false;
+  if (cfg.ownerUserId) return user.id === cfg.ownerUserId;
+  if (cfg.ownerUsername) return user.username === cfg.ownerUsername && user.host == null;
+  return false;
+}
+
+export function isBotOrSelf(user, cfg) {
+  if (!user) return true;
+  if (user.isBot === true) return true;
+  if (cfg.botUserId && user.id === cfg.botUserId) return true;
+  if (cfg.botUsername && user.host == null && user.username === cfg.botUsername) return true;
+  return false;
+}
+
+export function isBotAccount(user, cfg) {
+  if (!user) return false;
+  if (cfg.botUserId && user.id === cfg.botUserId) return true;
+  if (cfg.botUsername && user.host == null && user.username === cfg.botUsername) return true;
+  return false;
+}
+
+export function isDuplicateMentionEvent(payload, cfg) {
+  if (payload.type !== "mention" || (!cfg.botUserId && !cfg.botUsername)) return false;
+  const note = payload.body?.note;
+  if (!note) return false;
+  const replyUser = note.reply?.user ?? null;
+  const renoteUser = note.renote?.user ?? null;
+  return isBotAccount(replyUser, cfg) || isBotAccount(renoteUser, cfg);
+}
+
+function ignored(reason) {
+  return Response.json({ ok: true, ignored: true, reason });
+}
+
+export function dailyRateKey(userId, now = Date.now()) {
+  return `${RATE_PREFIX}${JST_DAY.format(now)}:${userId}`;
+}
+
+function parseKvCount(raw) {
+  if (raw == null) return 0;
+  const n = typeof raw === "number" ? raw : parseInt(String(raw), 10);
+  return Number.isFinite(n) ? n : 0;
+}
+
+export async function takeDailySlot(storage, userId, now = Date.now()) {
+  const key = dailyRateKey(userId, now);
+  try {
+    const current = parseKvCount(await storage.get(key));
+    if (current >= DAILY_LIMIT) return false;
+    await storage.put(key, String(current + 1), { expirationTtl: 86_400 });
+    return true;
+  } catch (e) {
+    console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
+    return false;
+  }
+}
+
+export async function readTextWithLimit(request, maxBytes) {
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      try {
+        await reader.cancel("body too large");
+      } catch {
+        /* ignore */
+      }
+      return null;
+    }
+    chunks.push(value);
+  }
+  if (total === 0) return "";
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+async function misskeyApi(cfg, endpoint, token, params = {}, signal) {
+  const res = await fetch(`${cfg.misskey}/api/${endpoint}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "User-Agent": UA,
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(params),
+    signal,
+  });
+  if (!res.ok) throw new Error(`misskey ${endpoint} ${res.status}`);
+  return res.status === 204 ? null : res.json();
+}
+
+async function forwardToGrokBot(cfg, body) {
+  try {
+    const res = await fetch(cfg.grokbUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": UA,
+        Authorization: `Bearer ${cfg.grokbSecret}`,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15_000),
+    });
+    return res;
+  } catch (e) {
+    console.warn(JSON.stringify({ error: "grokb-forward-failed", detail: String(e) }));
+    return new Response(null, { status: 502 });
+  }
+}
+
+function grokRelayResponse(res) {
+  return Response.json({ ok: res.ok, forwarded: res.ok, upstreamStatus: res.status }, { status: res.status });
+}
+
+async function maybeAck(cfg, noteId, ctx) {
+  if (!cfg.enableAck || !cfg.misskeyToken || !noteId) return;
+  const work = misskeyApi(
+    cfg,
+    "notes/reactions/create",
+    cfg.misskeyToken,
+    { noteId, reaction: "👀" },
+    AbortSignal.timeout(5_000),
+  ).catch((e) => {
+    console.warn(JSON.stringify({ error: "ack-failed", detail: String(e) }));
+  });
+  ctx.waitUntil(work);
+}
+
+export async function authorizeActor(user, cfg) {
+  if (isOwner(user, cfg)) return { allowed: true };
+
+  if (!cfg.allowMutual) {
+    return { allowed: false, reason: "not-owner" };
+  }
+
+  if (!cfg.misskeyToken) {
+    return { allowed: false, reason: "mutual-mode-missing-token" };
+  }
+
+  let relation;
+  try {
+    relation = await misskeyApi(
+      cfg,
+      "users/relation",
+      cfg.misskeyToken,
+      { userId: user.id },
+      AbortSignal.timeout(5_000),
+    );
+    if (Array.isArray(relation)) [relation] = relation;
+  } catch {
+    return { allowed: false, reason: "relation-unavailable", status: 503 };
+  }
+
+  if (relation?.isFollowing !== true || relation?.isFollowed !== true) {
+    return { allowed: false, reason: "not-mutual" };
+  }
+
+  if (!cfg.rateLimit) {
+    return { allowed: true };
+  }
+
+  const slot = await takeDailySlot(cfg.rateLimit, user.id);
+  if (!slot) return { allowed: false, reason: "rate-limited" };
+  return { allowed: true };
+}
+
+export async function processNoteEvent(cfg, payload, ctx) {
+  if (isDuplicateMentionEvent(payload, cfg)) {
+    return ignored("duplicate-mention");
+  }
+
+  const note = payload.body?.note;
+  const user = note?.user;
+  if (typeof user?.id !== "string" || !user.id || typeof note.id !== "string" || !note.id) {
+    return ignored("invalid-note");
+  }
+
+  if (note.visibility === "specified" && !cfg.allowDm) {
+    return ignored("dm-not-allowed");
+  }
+
+  if (isBotOrSelf(user, cfg)) return ignored("bot-or-self");
+
+  const auth = await authorizeActor(user, cfg);
+  if (!auth.allowed) {
+    if (auth.status === 503) {
+      return new Response("relation check unavailable", { status: 503 });
+    }
+    return ignored(auth.reason);
+  }
+
+  const normalized = normalizeNoteEvent(payload, cfg.misskey);
+  const res = await forwardToGrokBot(cfg, normalized);
+  console.log(
+    JSON.stringify({
+      eventType: payload.type,
+      noteId: note.id,
+      userId: user.id,
+      grokbStatus: res.status,
+    }),
+  );
+
+  if (res.ok) await maybeAck(cfg, note.id, ctx);
+  return grokRelayResponse(res);
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const cfg = config(env);
+    const url = new URL(request.url);
+
+    if (request.method !== "POST" || (url.pathname !== "/" && url.pathname !== "/webhook")) {
+      return new Response("method not allowed", { status: 405 });
+    }
+
+    const secret = request.headers.get("X-Misskey-Hook-Secret");
+    if (!secret) return new Response("missing secret", { status: 401 });
+    if (!(await secretMatches(secret, cfg.hookSecret))) {
+      return new Response("unauthorized", { status: 401 });
+    }
+
+    const contentLength = Number(request.headers.get("Content-Length") ?? 0);
+    if (contentLength > MAX_HOOK_BODY_BYTES) {
+      return new Response("body too large", { status: 413 });
+    }
+
+    const bodyText = await readTextWithLimit(request, MAX_HOOK_BODY_BYTES);
+    if (bodyText == null) return new Response("body too large", { status: 413 });
+
+    let payload;
+    try {
+      payload = JSON.parse(bodyText);
+    } catch {
+      return new Response("invalid json", { status: 400 });
+    }
+
+    if (payload?.server !== cfg.misskey) {
+      return new Response("unknown server", { status: 403 });
+    }
+
+    if (!HOOK_TYPES.has(payload.type)) {
+      return new Response("unsupported type", { status: 400 });
+    }
+
+    if (!isNoteHook(payload)) {
+      return ignored("not-actionable-renote");
+    }
+
+    return processNoteEvent(cfg, payload, ctx);
+  },
+};
