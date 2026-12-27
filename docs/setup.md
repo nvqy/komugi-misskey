@@ -1,0 +1,81 @@
+# セットアップ（komugi-misskey）
+
+公開例ではすべてダミー値を使います。実運用のホスト名・ユーザー ID・トークンは **リポジトリにコミットしない** でください。
+
+## 1. Misskey 側
+
+1. ボット用アカウント `komugi` を作成（`isBot` をオン推奨）。
+2. **設定 → API → アクセストークン** でトークンを発行（`write:notes` など必要な権限）。
+3. **設定 → Webhook** で新規作成:
+   - URL: 後述の Cloudflare Worker の URL（`https://….workers.dev/`）
+   - シークレット: ランダムな文字列（`MISSKEY_HOOK_SECRET` として Worker に保存）
+   - イベント: `mention`, `reply`, `renote`（引用付きリノート用）
+
+オーナーアカウントのユーザー ID を控え、`MISSKEY_OWNER_USER_ID` に設定します。**ID を設定したら `MISSKEY_OWNER_USERNAME` は使われません**（`wrangler.toml.example` の USERNAME 行はコメントアウト推奨）。ID が難しい検証環境だけ `MISSKEY_OWNER_USERNAME`（ローカル `host == null` のみ）でも可。ダミーの `owner_user_id` のまま deploy すると Worker は起動時にエラーになります。
+
+## 2. Cloudflare Worker（relay）
+
+```bash
+cd relay
+cp wrangler.toml.example wrangler.toml
+# wrangler.toml の [vars] を編集
+
+npx wrangler secret put GROKBOT_WEBHOOK_SECRET
+npx wrangler secret put MISSKEY_HOOK_SECRET
+# ENABLE_ACK_REACTION=true や ALLOW_MUTUAL_FOLLOWS=true のとき
+npx wrangler secret put MISSKEY_TOKEN
+
+npx wrangler deploy
+```
+
+### 主な環境変数
+
+| 名前 | 説明 |
+|------|------|
+| `GROKBOT_WEBHOOK_URL` | Grok Bot Webhook Routine の URL |
+| `GROKBOT_WEBHOOK_SECRET` | Routine の Bearer シークレット |
+| `MISSKEY_HOOK_SECRET` | Misskey Webhook シークレット |
+| `MISSKEY_HOST` | `https://misskey.example.com` |
+| `MISSKEY_OWNER_USER_ID` | オーナーのユーザー ID（デフォルトでこの人だけ起動） |
+| `MISSKEY_OWNER_USERNAME` | （任意）ID 未設定時のみ、ローカルユーザー名でオーナー判定 |
+| `MISSKEY_BOT_USER_ID` | ボットのユーザー ID（二重 Webhook 抑制・自己除外に推奨） |
+| `MISSKEY_BOT_USERNAME` | ローカル `@komugi` 等（ID 未設定時のフォールバック） |
+| `ALLOW_DM` | `"true"` でない限り `visibility: specified` の Webhook を無視 |
+| `ALLOW_MUTUAL_FOLLOWS` | `"true"` で相互フォローのみ追加許可（オフ推奨） |
+| `ENABLE_ACK_REACTION` | `"true"` で受信ノートに 👀（要 `MISSKEY_TOKEN`） |
+
+相互フォロー＋日次上限（10件/ユーザー/JST日）を使う場合は `wrangler.toml` の KV バインディング `RATE_LIMIT` を有効化してください。
+
+## 3. Grok Bot Webhook Routine
+
+1. Grok Bot で **Routine → Webhook** を作成し、URL と Bearer トークンを発行。
+2. `relay/wrangler.toml` の `GROKBOT_WEBHOOK_URL` に Routine URL を設定。
+3. `routine/webhook-prompt.md` の本文を Routine プロンプトに貼り付け。
+4. リポジトリをボットの作業環境にクローン（または依存パスを設定）。
+
+## 4. Grok Bot Vault（Shell 用 CLI）
+
+Grok Bot の環境シークレットに設定:
+
+| 名前 | 例 |
+|------|-----|
+| `MISSKEY_HOST` | `https://misskey.example.com` |
+| `MISSKEY_TOKEN` | （ボット API トークン） |
+| `MISSKEY_OWNER_USER_ID` | （オーナーのユーザー ID。Routine で「オーナー」判定に使う） |
+
+オプション: `ALLOW_DM=true`（通常は設定しない）
+
+動作確認:
+
+```bash
+python3 cli/mk.py me
+python3 cli/mk.py tl -n 5
+```
+
+## 5. 動作テスト
+
+1. オーナーアカウントから `@komugi` にメンション。
+2. Worker ログで Grok Bot への転送を確認。
+3. Grok Bot が Routine で起動し、返信またはリアクションされることを確認。
+
+相互フォロー以外のユーザーからのメンションは HTTP 200 `{ "ok": true, "ignored": true, "reason": "not-owner" }` となり、Misskey は再送しません。

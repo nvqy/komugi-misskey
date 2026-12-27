@@ -1,0 +1,331 @@
+import { test, beforeEach, afterEach, mock } from "node:test";
+import assert from "node:assert/strict";
+import worker, {
+  secretMatches,
+  normalizeNoteEvent,
+  isOwner,
+  isBotOrSelf,
+  authorizeActor,
+  dailyRateKey,
+  takeDailySlot,
+  isNoteHook,
+  isDuplicateMentionEvent,
+  config,
+} from "../src/worker.js";
+
+const misskey = "https://misskey.example.com";
+const baseEnv = {
+  GROKBOT_WEBHOOK_URL: "https://grokbot.example.com/webhook",
+  GROKBOT_WEBHOOK_SECRET: "grokb-secret",
+  MISSKEY_HOOK_SECRET: "hook-secret",
+  MISSKEY_HOST: misskey,
+  MISSKEY_OWNER_USER_ID: "owner-id",
+  MISSKEY_BOT_USER_ID: "bot-id",
+  MISSKEY_BOT_USERNAME: "komugi",
+};
+
+let calls;
+let grokStatus;
+const realFetch = globalThis.fetch;
+
+function fakeKv() {
+  const data = new Map();
+  return {
+    async get(key, type) {
+      const v = data.get(key);
+      if (v == null) return null;
+      return type === "json" ? v : String(v);
+    },
+    async put(key, value) {
+      data.set(key, value);
+    },
+    _data: data,
+  };
+}
+
+beforeEach(() => {
+  calls = [];
+  grokStatus = 200;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    if (String(url).includes("/api/")) {
+      if (String(url).endsWith("/users/relation")) {
+        return Response.json([{ isFollowing: true, isFollowed: true }]);
+      }
+      if (String(url).endsWith("/notes/reactions/create")) {
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({});
+    }
+    return new Response("ok", { status: grokStatus });
+  };
+});
+afterEach(() => {
+  globalThis.fetch = realFetch;
+});
+
+const owner = { id: "owner-id", username: "owner_user", host: null, isBot: false };
+const stranger = { id: "alice", username: "alice", host: null, isBot: false };
+
+function notePayload({ type = "mention", user = owner, id = "n1", server = misskey, ...note } = {}) {
+  return JSON.stringify({
+    server,
+    type,
+    body: { note: { id, user, visibility: "public", text: "hello", createdAt: "2026-01-01T00:00:00.000Z", ...note } },
+  });
+}
+
+async function post(body, env = baseEnv, secret = "hook-secret") {
+  return worker.fetch(
+    new Request("https://relay.example.com/", {
+      method: "POST",
+      headers: { "X-Misskey-Hook-Secret": secret, "Content-Type": "application/json" },
+      body,
+    }),
+    env,
+    { waitUntil() {} },
+  );
+}
+
+test("secretMatches uses constant-time digest compare", async () => {
+  assert.equal(await secretMatches("hook-secret", "hook-secret"), true);
+  assert.equal(await secretMatches("wrong", "hook-secret"), false);
+  assert.equal(await secretMatches("", "hook-secret"), false);
+});
+
+test("normalizeNoteEvent maps fields", () => {
+  const payload = {
+    type: "reply",
+    body: {
+      note: {
+        id: "n1",
+        replyId: "root",
+        user: owner,
+        text: "hi",
+        cw: null,
+        visibility: "public",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      },
+    },
+  };
+  assert.deepEqual(normalizeNoteEvent(payload, misskey), {
+    eventType: "reply",
+    noteId: "n1",
+    replyId: "root",
+    renoteId: null,
+    userId: "owner-id",
+    username: "owner_user",
+    host: null,
+    visibility: "public",
+    text: "hi",
+    cw: null,
+    url: `${misskey}/notes/n1`,
+    createdAt: "2026-01-01T00:00:00.000Z",
+  });
+});
+
+test("isNoteHook accepts quote renotes with body", () => {
+  assert.equal(isNoteHook({ type: "mention" }), true);
+  assert.equal(isNoteHook({ type: "renote", body: { note: { renoteId: "x" } } }), false);
+  assert.equal(
+    isNoteHook({ type: "renote", body: { note: { renoteId: "x", text: "quote" } } }),
+    true,
+  );
+});
+
+test("rejects non-POST and missing secret", async () => {
+  assert.equal((await worker.fetch(new Request("https://relay/", { method: "GET" }), baseEnv)).status, 405);
+  assert.equal((await post(notePayload(), baseEnv, "")).status, 401);
+});
+
+test("rejects invalid secret before parsing body", async () => {
+  const res = await post(notePayload({ server: "https://evil.example.com" }), baseEnv, "wrong");
+  assert.equal(res.status, 401);
+  assert.equal(calls.length, 0);
+});
+
+test("rejects bad json, wrong server, and unsupported type", async () => {
+  assert.equal((await post("{")).status, 400);
+  assert.equal((await post(notePayload({ server: "https://evil.example.com" }))).status, 403);
+  assert.equal((await post(notePayload({ type: "followed" }))).status, 400);
+  assert.equal(calls.length, 0);
+});
+
+test("owner mention forwards normalized payload with bearer auth", async () => {
+  const res = await post(notePayload());
+  assert.equal(res.status, 200);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, baseEnv.GROKBOT_WEBHOOK_URL);
+  assert.equal(calls[0].init.headers.Authorization, "Bearer grokb-secret");
+  const body = JSON.parse(calls[0].init.body);
+  assert.equal(body.eventType, "mention");
+  assert.equal(body.noteId, "n1");
+  assert.equal(body.userId, "owner-id");
+});
+
+test("non-owner ignored by default", async () => {
+  const res = await post(notePayload({ user: stranger }));
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true, ignored: true, reason: "not-owner" });
+  assert.equal(calls.length, 0);
+});
+
+test("owner match by local username when user id unset", async () => {
+  const { MISSKEY_OWNER_USER_ID: _omit, ...rest } = baseEnv;
+  const env = { ...rest, MISSKEY_OWNER_USERNAME: "real_owner" };
+  const res = await post(
+    notePayload({ user: { ...owner, username: "real_owner" } }),
+    env,
+  );
+  assert.equal(res.status, 200);
+  assert.equal(calls[0].url, env.GROKBOT_WEBHOOK_URL);
+});
+
+test("owner id takes precedence over matching username", async () => {
+  const env = { ...baseEnv, MISSKEY_OWNER_USER_ID: "owner-id", MISSKEY_OWNER_USERNAME: "owner_user" };
+  const wrongName = { ...stranger, username: "owner_user", host: null };
+  const res = await post(notePayload({ user: wrongName }), env);
+  assert.deepEqual(await res.json(), { ok: true, ignored: true, reason: "not-owner" });
+});
+
+test("drops duplicate mention when reply event will follow", async () => {
+  const payload = notePayload({
+    type: "mention",
+    reply: { user: { id: "bot-id", username: "komugi", host: null } },
+  });
+  assert.equal(isDuplicateMentionEvent(JSON.parse(payload), config(baseEnv)), true);
+  const res = await post(payload);
+  assert.deepEqual(await res.json(), { ok: true, ignored: true, reason: "duplicate-mention" });
+  assert.equal(calls.length, 0);
+});
+
+test("duplicate mention uses bot username when bot user id unset", async () => {
+  const env = { ...baseEnv, MISSKEY_BOT_USER_ID: "bot_user_id" };
+  const payload = notePayload({
+    type: "mention",
+    reply: { user: { username: "komugi", host: null } },
+  });
+  assert.equal(isDuplicateMentionEvent(JSON.parse(payload), config(env)), true);
+});
+
+test("drops DM notes unless ALLOW_DM is enabled", async () => {
+  const res = await post(notePayload({ visibility: "specified" }));
+  assert.deepEqual(await res.json(), { ok: true, ignored: true, reason: "dm-not-allowed" });
+  const env = { ...baseEnv, ALLOW_DM: "true" };
+  const ok = await post(notePayload({ visibility: "specified" }), env);
+  assert.equal(ok.status, 200);
+  assert.equal(calls[0].url, env.GROKBOT_WEBHOOK_URL);
+});
+
+test("drops bots and self", async () => {
+  for (const user of [
+    { ...stranger, isBot: true },
+    { id: "bot-id", username: "komugi", host: null, isBot: false },
+    { id: "bot-id", username: "other", host: null, isBot: false },
+  ]) {
+    const res = await post(notePayload({ user }));
+    assert.equal((await res.json()).reason, "bot-or-self");
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("mutual follow mode with rate limit", async () => {
+  const kv = fakeKv();
+  const env = {
+    ...baseEnv,
+    ALLOW_MUTUAL_FOLLOWS: "true",
+    MISSKEY_TOKEN: "ms-token",
+    RATE_LIMIT: kv,
+  };
+  for (let i = 0; i < 10; i++) {
+    const res = await post(notePayload({ user: stranger, id: `n${i}` }), env);
+    assert.equal(res.status, 200);
+  }
+  const limited = await post(notePayload({ user: stranger, id: "n11" }), env);
+  assert.deepEqual(await limited.json(), { ok: true, ignored: true, reason: "rate-limited" });
+  assert.equal(calls.filter((c) => c.url === env.GROKBOT_WEBHOOK_URL).length, 10);
+});
+
+test("mutual mode rejects non-mutual", async () => {
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    if (String(url).endsWith("/users/relation")) {
+      return Response.json([{ isFollowing: true, isFollowed: false }]);
+    }
+    return new Response("ok", { status: 200 });
+  };
+  const env = { ...baseEnv, ALLOW_MUTUAL_FOLLOWS: "true", MISSKEY_TOKEN: "ms-token" };
+  const res = await post(notePayload({ user: stranger }), env);
+  assert.deepEqual(await res.json(), { ok: true, ignored: true, reason: "not-mutual" });
+});
+
+test("optional ack reaction after successful forward", async () => {
+  const env = {
+    ...baseEnv,
+    ENABLE_ACK_REACTION: "true",
+    MISSKEY_TOKEN: "ms-token",
+  };
+  let ack;
+  const ctx = { waitUntil(p) { ack = p; } };
+  await worker.fetch(
+    new Request("https://relay/", {
+      method: "POST",
+      headers: { "X-Misskey-Hook-Secret": "hook-secret" },
+      body: notePayload(),
+    }),
+    env,
+    ctx,
+  );
+  await ack;
+  assert.ok(calls.some((c) => String(c.url).endsWith("/notes/reactions/create")));
+});
+
+test("passes grokbot error status through without upstream body", async () => {
+  grokStatus = 502;
+  const res = await post(notePayload());
+  assert.equal(res.status, 502);
+  const body = await res.json();
+  assert.equal(body.ok, false);
+  assert.equal(body.upstreamStatus, 502);
+});
+
+test("takeDailySlot increments per JST day", async () => {
+  const kv = fakeKv();
+  const now = Date.parse("2026-12-20T15:00:00.000Z");
+  const nowMock = mock.method(Date, "now", () => now);
+  try {
+    const key = dailyRateKey("user1", now);
+    for (let i = 0; i < 10; i++) assert.equal(await takeDailySlot(kv, "user1", now), true);
+    assert.equal(await takeDailySlot(kv, "user1", now), false);
+    assert.equal(kv._data.get(key), "10");
+  } finally {
+    nowMock.mock.restore();
+  }
+});
+
+test("config fails loudly on missing vars and placeholder owner", () => {
+  assert.throws(() => config({}), /missing/);
+  assert.throws(
+    () =>
+      config({
+        ...baseEnv,
+        MISSKEY_OWNER_USER_ID: "owner_user_id",
+        MISSKEY_OWNER_USERNAME: "owner_user",
+      }),
+    /missing owner/,
+  );
+});
+
+test("authorizeActor owner bypasses mutual checks", async () => {
+  const cfg = config(baseEnv);
+  const auth = await authorizeActor(owner, cfg);
+  assert.equal(auth.allowed, true);
+  assert.equal(calls.length, 0);
+});
+
+test("isOwner and isBotOrSelf helpers", () => {
+  const cfg = config(baseEnv);
+  assert.equal(isOwner(owner, cfg), true);
+  assert.equal(isOwner(stranger, cfg), false);
+  assert.equal(isBotOrSelf({ id: "bot-id", isBot: false }, cfg), true);
+});

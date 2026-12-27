@@ -1,0 +1,33 @@
+# Copy to wrangler.toml and edit [vars]. Secrets via `npx wrangler secret put …`.
+name = "komugi-misskey-relay"
+main = "src/worker.js"
+compatibility_date = "2026-11-01"
+
+[vars]
+# ダッシュボードに平文で出るため秘匿したい場合は代わりに `wrangler secret put GROKBOT_WEBHOOK_URL` も可
+GROKBOT_WEBHOOK_URL = "https://cursor.com/api/webhooks/YOUR_ROUTINE_ID"
+ALLOW_DM = "false"
+MISSKEY_HOST = "https://misskey.example.com"
+# 所有者のみが Grok Bot を起動（デフォルト）。相互フォロー許可は ALLOW_MUTUAL_FOLLOWS = "true"
+# 本番では実 ID を設定（ダミーのまま deploy すると Worker 起動時にエラー）
+MISSKEY_OWNER_USER_ID = "owner_user_id"
+# ID を設定している場合は USERNAME は無視されます。ID のみ使うなら行ごとコメントアウト推奨。
+# MISSKEY_OWNER_USERNAME = "owner_user"
+MISSKEY_BOT_USER_ID = "bot_user_id"
+MISSKEY_BOT_USERNAME = "komugi"
+ALLOW_MUTUAL_FOLLOWS = "false"
+ENABLE_ACK_REACTION = "false"
+
+# Wrangler secrets（コミットしない）:
+#   GROKBOT_WEBHOOK_SECRET  — Grok Bot Webhook Routine の Bearer トークン
+#   MISSKEY_HOOK_SECRET     — Misskey Webhook のシークレット（X-Misskey-Hook-Secret と照合）
+# 任意（ENABLE_ACK_REACTION=true または ALLOW_MUTUAL_FOLLOWS=true のとき）:
+#   MISSKEY_TOKEN           — ボットアカウントの API トークン
+
+# 相互フォロー＋日次レート制限（10件/ユーザー/JST日）を使う場合は KV をバインド:
+# [[kv_namespaces]]
+# binding = "RATE_LIMIT"
+# id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+[observability]
+enabled = true
