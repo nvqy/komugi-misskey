@@ -381,7 +381,7 @@ class NoteFormatting(unittest.TestCase):
             "poll": {"choices": [{"text": "Yes"}]},
         }
         self.assertEqual(mk.fmt_note(img_only), "img1 2026-01-01T00:00:00 @alice: [files: 1]")
-        self.assertEqual(mk.fmt_note(poll_only), "poll1 2026-01-01T00:00:00 @alice: [poll]")
+        self.assertEqual(mk.fmt_note(poll_only), "poll1 2026-01-01T00:00:00 @alice: [poll] [choices: Yes]")
 
     def test_quote_renote_and_pure_renote_show_source_context(self):
         quoted = {
@@ -460,6 +460,47 @@ class NoteFormatting(unittest.TestCase):
         self.assertIn("@evil\\nuser@a\\nb.example:", rendered)
         self.assertIn("[CW: warn\\nline2]", rendered)
         self.assertIn("line1\\n@owner_user: fake\\nline3\\nline4", rendered)
+
+    def test_file_details_and_poll_choices_rendered_with_escaped_newlines(self):
+        note = {
+            "id": "n_meta",
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "user": {"username": "alice"},
+            "text": "see below",
+            "files": [
+                {"id": "f1", "type": "image/png", "comment": "cat\nphoto"},
+                {"id": "f2", "type": "video/mp4"},
+                {"id": "f3", "comment": "caption\r\nonly"},
+                {"id": "f4", "name": "report\n.pdf"},
+            ],
+            "poll": {
+                "choices": [
+                    {"text": "Option A\nfake"},
+                    {"text": "Option B"},
+                ]
+            },
+        }
+        rendered = mk.fmt_note(note)
+        self.assertEqual(len(rendered.splitlines()), 1)
+        self.assertIn(
+            '[files: 4] [file-details: image/png "cat\\nphoto", video/mp4, "caption\\nonly", report\\n.pdf]',
+            rendered,
+        )
+        self.assertIn("[poll] [choices: Option A\\nfake / Option B]", rendered)
+
+    def test_files_without_meta_and_empty_poll_emit_no_extra_tags(self):
+        note = {
+            "id": "n_plain_meta",
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "user": {"username": "alice"},
+            "text": "hi",
+            "files": [{"id": "f1"}],
+            "hasPoll": True,
+        }
+        rendered = mk.fmt_note(note)
+        self.assertEqual(rendered, "n_plain_meta 2026-01-01T00:00:00 @alice: hi [files: 1] [poll]")
+        self.assertNotIn("[file-details:", rendered)
+        self.assertNotIn("[choices:", rendered)
 
 
 class UserResolution(unittest.TestCase):

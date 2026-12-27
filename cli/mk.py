@@ -166,6 +166,50 @@ def fmt_note_scope(n):
     return " ".join(tags)
 
 
+def fmt_file_details(n):
+    files = n.get("files")
+    if not isinstance(files, list) or not files:
+        return ""
+    has_meta = any(
+        isinstance(f, dict) and ((f.get("type") or "") or (f.get("comment") or ""))
+        for f in files
+    )
+    if not has_meta:
+        return ""
+    details = []
+    for f in files:
+        if not isinstance(f, dict):
+            continue
+        ftype = inline_text(f.get("type") or "")
+        comment = inline_text(f.get("comment") or "")
+        name = inline_text(f.get("name") or "")
+        parts = []
+        if ftype:
+            parts.append(ftype)
+        if comment:
+            parts.append(f'"{comment}"')
+        if not parts and name:
+            parts.append(name)
+        if parts:
+            details.append(" ".join(parts))
+    return f"[file-details: {', '.join(details)}]" if details else ""
+
+
+def fmt_poll_choices(n):
+    poll = n.get("poll")
+    if not isinstance(poll, dict):
+        return ""
+    choices = poll.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return ""
+    texts = [
+        inline_text(c.get("text"))
+        for c in choices
+        if isinstance(c, dict) and c.get("text")
+    ]
+    return f"[choices: {' / '.join(texts)}]" if texts else ""
+
+
 def fmt_note_content(n, include_scope=True):
     parts = []
     if include_scope:
@@ -181,8 +225,14 @@ def fmt_note_content(n, include_scope=True):
     fcount = note_file_count(n)
     if fcount > 0:
         parts.append(f"[files: {fcount}]")
+        file_details = fmt_file_details(n)
+        if file_details:
+            parts.append(file_details)
     if note_has_poll(n):
         parts.append("[poll]")
+        poll_choices = fmt_poll_choices(n)
+        if poll_choices:
+            parts.append(poll_choices)
     return " ".join(parts)
 
 
