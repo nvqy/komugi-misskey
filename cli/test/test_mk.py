@@ -94,6 +94,40 @@ class NoteSafety(unittest.TestCase):
                         mk.main()
             create = api.call_args_list[-1].args[1]
             self.assertEqual(create["visibility"], "followers")
+            self.assertNotIn("localOnly", create)
+            self.assertNotIn("cw", create)
+
+    def test_local_only_flag_sets_local_only(self):
+        with patch.dict(mk.os.environ, {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "t"}):
+            with patch.object(mk, "api", return_value={"createdNote": {"id": "n1", "visibility": "public"}}) as api:
+                with patch("sys.argv", ["mk.py", "--raw", "note", "local hello", "--local-only"]):
+                    with patch("sys.stdout", new_callable=io.StringIO):
+                        mk.main()
+            create = api.call_args.args[1]
+            self.assertIs(create["localOnly"], True)
+
+    def test_reply_inherits_parent_local_only_and_cw(self):
+        parent = {"id": "p1", "visibility": "home", "localOnly": True, "cw": "ネタバレ注意"}
+        with patch.dict(mk.os.environ, {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "t"}):
+            with patch.object(mk, "api", side_effect=[parent, {"createdNote": {"id": "n1", "visibility": "home"}}]) as api:
+                with patch("sys.argv", ["mk.py", "--raw", "note", "reply", "--reply-to", "p1"]):
+                    with patch("sys.stdout", new_callable=io.StringIO):
+                        mk.main()
+            create = api.call_args_list[-1].args[1]
+            self.assertEqual(create["visibility"], "home")
+            self.assertIs(create["localOnly"], True)
+            self.assertEqual(create["cw"], "ネタバレ注意")
+
+    def test_reply_explicit_cw_overrides_parent_cw(self):
+        parent = {"id": "p1", "visibility": "public", "localOnly": True, "cw": "親CW"}
+        with patch.dict(mk.os.environ, {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "t"}):
+            with patch.object(mk, "api", side_effect=[parent, {"createdNote": {"id": "n1", "visibility": "public"}}]) as api:
+                with patch("sys.argv", ["mk.py", "--raw", "note", "reply", "--reply-to", "p1", "--cw", "上書きCW"]):
+                    with patch("sys.stdout", new_callable=io.StringIO):
+                        mk.main()
+            create = api.call_args_list[-1].args[1]
+            self.assertEqual(create["cw"], "上書きCW")
+            self.assertIs(create["localOnly"], True)
 
 
 class Subcommands(unittest.TestCase):
@@ -126,6 +160,34 @@ class Subcommands(unittest.TestCase):
                 {"noteId": "note1", "reaction": "👍"},
             )
             self.assertEqual(json.loads(out.getvalue())["ok"], True)
+
+    def test_unreact_subcommand(self):
+        with patch.object(mk, "api", return_value=None) as api:
+            with patch("sys.argv", ["mk.py", "--raw", "unreact", "note1"]):
+                with patch("sys.stdout", new_callable=io.StringIO) as out:
+                    mk.main()
+            api.assert_called_with(
+                "notes/reactions/delete",
+                {"noteId": "note1"},
+            )
+            data = json.loads(out.getvalue())
+            self.assertEqual(data["ok"], True)
+            self.assertEqual(data["noteId"], "note1")
+
+    def test_cmd_unreact_strips_whitespace_and_rejects_empty(self):
+        with patch.object(mk, "api", return_value=None) as api:
+            res = mk.cmd_unreact("  note42  ")
+            api.assert_called_once_with("notes/reactions/delete", {"noteId": "note42"})
+            self.assertEqual(res, {"ok": True, "noteId": "note42"})
+        for bad in ("", "   "):
+            with self.assertRaises(SystemExit):
+                mk.cmd_unreact(bad)
+
+    def test_unreact_uses_single_attempt_without_retry(self):
+        with patch.object(mk, "_send", return_value=None) as send:
+            mk.cmd_unreact("note1")
+            send.assert_called_once()
+            self.assertEqual(send.call_args.kwargs.get("retries"), 1)
 
     def test_thread_includes_target_note_and_chronological_ancestors(self):
         ancestors = [{"id": "root", "createdAt": "2026-01-01", "user": {"username": "owner"}, "text": "root"}]
@@ -200,10 +262,168 @@ class Subcommands(unittest.TestCase):
         api.assert_called_with("following/create", {"userId": "uid"})
 
 
+class NoteFormatting(unittest.TestCase):
+    def test_plain_public_note_preserves_legacy_format(self):
+        note = {
+            "id": "n1",
+            "createdAt": "2026-01-01T12:34:56.789Z",
+            "user": {"username": "alice", "host": None},
+            "visibility": "public",
+            "localOnly": False,
+            "cw": None,
+            "text": "hello world",
+            "files": [],
+            "poll": None,
+            "renote": None,
+        }
+        self.assertEqual(mk.fmt_note(note), "n1 2026-01-01T12:34:56 @alice: hello world")
+
+    def test_visibility_local_cw_files_and_poll_tags(self):
+        note = {
+            "id": "n2",
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "user": {"username": "alice"},
+            "visibility": "followers",
+            "localOnly": True,
+            "cw": "ネタバレ",
+            "text": "本文",
+            "files": [{"id": "f1"}, {"id": "f2"}],
+            "poll": {"choices": [{"text": "A"}, {"text": "B"}]},
+        }
+        formatted = mk.fmt_note(note)
+        self.assertIn("[followers]", formatted)
+        self.assertIn("[local]", formatted)
+        self.assertIn("[CW: ネタバレ]", formatted)
+        self.assertIn("本文", formatted)
+        self.assertIn("[files: 2]", formatted)
+        self.assertIn("[poll]", formatted)
+
+    def test_media_or_poll_only_note_is_not_blank(self):
+        img_only = {
+            "id": "img1",
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "user": {"username": "alice"},
+            "text": None,
+            "fileIds": ["f1"],
+        }
+        poll_only = {
+            "id": "poll1",
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "user": {"username": "alice"},
+            "text": None,
+            "poll": {"choices": [{"text": "Yes"}]},
+        }
+        self.assertEqual(mk.fmt_note(img_only), "img1 2026-01-01T00:00:00 @alice: [files: 1]")
+        self.assertEqual(mk.fmt_note(poll_only), "poll1 2026-01-01T00:00:00 @alice: [poll]")
+
+    def test_quote_renote_and_pure_renote_show_source_context(self):
+        quoted = {
+            "id": "orig1",
+            "user": {"username": "bob", "host": "remote.example.net"},
+            "cw": "元CW",
+            "text": "元ノート本文",
+            "fileIds": ["rf1", "rf2"],
+            "poll": {"choices": []},
+        }
+        quote_note = {
+            "id": "q1",
+            "createdAt": "2026-01-02T10:00:00.000Z",
+            "user": {"username": "alice"},
+            "visibility": "home",
+            "localOnly": True,
+            "text": "これ見て",
+            "renote": quoted,
+        }
+        q_fmt = mk.fmt_note(quote_note)
+        self.assertIn("[home]", q_fmt)
+        self.assertIn("[local]", q_fmt)
+        self.assertIn("これ見て", q_fmt)
+        self.assertIn("QT @bob@remote.example.net:", q_fmt)
+        self.assertIn("[CW: 元CW]", q_fmt)
+        self.assertIn("元ノート本文", q_fmt)
+        self.assertIn("[files: 2]", q_fmt)
+        self.assertIn("[poll]", q_fmt)
+
+        pure_rn = {
+            "id": "rn1",
+            "createdAt": "2026-01-02T11:00:00.000Z",
+            "user": {"username": "alice"},
+            "text": None,
+            "renote": quoted,
+        }
+        rn_fmt = mk.fmt_note(pure_rn)
+        self.assertIn("RN @bob@remote.example.net:", rn_fmt)
+        self.assertIn("元ノート本文", rn_fmt)
+
+    def test_thread_renders_quote_renote_details(self):
+        quote_note = {
+            "id": "q1",
+            "createdAt": "2026-01-02T10:00:00.000Z",
+            "user": {"username": "owner"},
+            "text": "どう思う？",
+            "renote": {
+                "id": "orig1",
+                "user": {"username": "bob"},
+                "cw": "注意",
+                "text": "引用された投稿",
+                "files": [{"id": "f1"}],
+            },
+        }
+        with patch.dict(mk.os.environ, {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "t"}):
+            with patch.object(mk, "api", side_effect=[[], quote_note, []]):
+                with patch("sys.argv", ["mk.py", "thread", "q1"]):
+                    with patch("sys.stdout", new_callable=io.StringIO) as out:
+                        mk.main()
+        rendered = out.getvalue()
+        self.assertIn("どう思う？", rendered)
+        self.assertIn("QT @bob: [CW: 注意] 引用された投稿 [files: 1]", rendered)
+
+
+class UserResolution(unittest.TestCase):
+    def test_local_server_host_omitted_case_insensitively(self):
+        with patch.dict(mk.os.environ, {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "t"}):
+            with patch.object(mk, "api", return_value={"id": "u1"}) as api:
+                mk.resolve_user("@alice@misskey.example.com")
+                api.assert_called_with("users/show", {"username": "alice"})
+                mk.resolve_user("@alice@MISSKEY.EXAMPLE.COM")
+                api.assert_called_with("users/show", {"username": "alice"})
+
+    def test_local_server_with_port_matches_hostname_and_netloc(self):
+        with patch.dict(mk.os.environ, {"MISSKEY_HOST": "http://localhost:3000", "MISSKEY_TOKEN": "t"}):
+            with patch.object(mk, "api", return_value={"id": "u1"}) as api:
+                mk.resolve_user("@alice@localhost:3000")
+                api.assert_called_with("users/show", {"username": "alice"})
+                mk.resolve_user("@alice@localhost")
+                api.assert_called_with("users/show", {"username": "alice"})
+
+    def test_remote_server_host_sent(self):
+        with patch.dict(mk.os.environ, {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "t"}):
+            with patch.object(mk, "api", return_value={"id": "u2"}) as api:
+                mk.resolve_user("@alice@remote.example.net")
+                api.assert_called_with("users/show", {"username": "alice", "host": "remote.example.net"})
+
+    def test_empty_username_exits(self):
+        with patch.dict(mk.os.environ, {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "t"}):
+            for bad in ("", "@", "@@misskey.example.com", "@alice@"):
+                with self.assertRaises(SystemExit):
+                    mk.resolve_user(bad)
+
+
 class ApiError(unittest.TestCase):
     def test_http_error_has_status(self):
         err = mk.ApiError("boom", status=500)
         self.assertEqual(err.status, 500)
+        self.assertIsNone(err.code)
+
+    def test_send_extracts_misskey_error_code(self):
+        req = mk.urllib.request.Request("https://misskey.example.com/api/notes/reactions/delete", method="POST")
+        body = io.BytesIO(json.dumps({"error": {"code": "NOT_REACTED", "message": "not reacted"}}).encode())
+        http_err = mk.urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, body)
+        with patch.object(mk.urllib.request, "urlopen", side_effect=http_err):
+            with self.assertRaises(mk.ApiError) as ctx:
+                mk._send(req, retries=1)
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(ctx.exception.code, "NOT_REACTED")
 
 
 if __name__ == "__main__":

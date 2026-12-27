@@ -117,11 +117,97 @@ test("normalizeNoteEvent maps fields", () => {
     username: "owner_user",
     host: null,
     visibility: "public",
+    localOnly: false,
     text: "hi",
     cw: null,
+    fileCount: 0,
+    hasPoll: false,
+    renote: null,
     url: `${misskey}/notes/n1`,
     createdAt: "2026-01-01T00:00:00.000Z",
   });
+});
+
+test("normalizeNoteEvent maps quote renote, localOnly, fileCount, and hasPoll", () => {
+  const payload = {
+    type: "quote",
+    body: {
+      note: {
+        id: "q1",
+        renoteId: "orig1",
+        user: owner,
+        text: "quoting this",
+        cw: "quote cw",
+        visibility: "followers",
+        localOnly: true,
+        files: [{ id: "f1" }, { id: "f2" }],
+        poll: { choices: [{ text: "yes" }, { text: "no" }] },
+        renote: {
+          id: "orig1",
+          user: { id: "u2", username: "bob", host: "remote.example.net" },
+          visibility: "home",
+          localOnly: true,
+          cw: "spoiler",
+          text: "original body",
+          fileIds: ["rf1", "rf2", "rf3"],
+          poll: null,
+        },
+        createdAt: "2026-01-02T00:00:00.000Z",
+      },
+    },
+  };
+  assert.deepEqual(normalizeNoteEvent(payload, misskey), {
+    eventType: "quote",
+    noteId: "q1",
+    replyId: null,
+    renoteId: "orig1",
+    userId: "owner-id",
+    username: "owner_user",
+    host: null,
+    visibility: "followers",
+    localOnly: true,
+    text: "quoting this",
+    cw: "quote cw",
+    fileCount: 2,
+    hasPoll: true,
+    renote: {
+      noteId: "orig1",
+      userId: "u2",
+      username: "bob",
+      host: "remote.example.net",
+      visibility: "home",
+      localOnly: true,
+      cw: "spoiler",
+      text: "original body",
+      fileCount: 3,
+      hasPoll: false,
+    },
+    url: `${misskey}/notes/q1`,
+    createdAt: "2026-01-02T00:00:00.000Z",
+  });
+
+  const fileIdsOnly = {
+    type: "mention",
+    body: {
+      note: {
+        id: "m1",
+        user: owner,
+        fileIds: ["a"],
+        renote: {
+          id: "orig2",
+          user: stranger,
+          poll: { choices: [] },
+        },
+      },
+    },
+  };
+  const norm = normalizeNoteEvent(fileIdsOnly, misskey);
+  assert.equal(norm.fileCount, 1);
+  assert.equal(norm.hasPoll, false);
+  assert.equal(norm.localOnly, false);
+  assert.equal(norm.renote.hasPoll, true);
+  assert.equal(norm.renote.localOnly, false);
+  assert.equal(norm.renote.fileCount, 0);
 });
 
 test("isNoteHook accepts quote renotes with body", () => {
@@ -129,6 +215,10 @@ test("isNoteHook accepts quote renotes with body", () => {
   assert.equal(isNoteHook({ type: "renote", body: { note: { renoteId: "x" } } }), false);
   assert.equal(
     isNoteHook({ type: "renote", body: { note: { renoteId: "x", text: "quote" } } }),
+    true,
+  );
+  assert.equal(
+    isNoteHook({ type: "renote", body: { note: { renoteId: "x", files: [{ id: "f1" }] } } }),
     true,
   );
 });

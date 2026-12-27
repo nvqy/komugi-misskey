@@ -73,6 +73,31 @@ export async function secretMatches(provided, expected) {
   return bytesEqual(providedHash, expectedHash);
 }
 
+function noteFileCount(note) {
+  return Array.isArray(note?.files)
+    ? note.files.length
+    : Array.isArray(note?.fileIds)
+      ? note.fileIds.length
+      : 0;
+}
+
+function normalizeRenote(renote) {
+  if (!renote || typeof renote !== "object" || Array.isArray(renote)) return null;
+  const user = renote.user ?? {};
+  return {
+    noteId: renote.id ?? null,
+    userId: user.id ?? null,
+    username: user.username ?? null,
+    host: user.host ?? null,
+    visibility: renote.visibility ?? null,
+    localOnly: renote.localOnly === true,
+    cw: renote.cw ?? null,
+    text: renote.text ?? null,
+    fileCount: noteFileCount(renote),
+    hasPoll: renote.poll != null,
+  };
+}
+
 export function isNoteHook(payload) {
   if (NOTE_HOOK_TYPES.has(payload.type)) return true;
   const note = payload.body?.note;
@@ -83,7 +108,7 @@ export function isNoteHook(payload) {
       note.cw != null ||
       note.replyId != null ||
       note.poll != null ||
-      (note.fileIds?.length ?? 0) > 0)
+      noteFileCount(note) > 0)
   );
 }
 
@@ -100,8 +125,12 @@ export function normalizeNoteEvent(payload, misskeyOrigin) {
     username: user.username ?? null,
     host: user.host ?? null,
     visibility: note.visibility ?? null,
+    localOnly: note.localOnly === true,
     text: note.text ?? null,
     cw: note.cw ?? null,
+    fileCount: noteFileCount(note),
+    hasPoll: note.poll != null,
+    renote: normalizeRenote(note.renote),
     url: note.id ? `${base}/notes/${note.id}` : null,
     createdAt: note.createdAt ?? null,
   };
