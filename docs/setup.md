@@ -11,7 +11,7 @@
    - シークレット: ランダムな文字列（`MISSKEY_HOOK_SECRET` として Worker に保存）
    - イベント: `mention`, `reply`, `renote`（引用付きリノート用）
 
-オーナーアカウントのユーザー ID を控え、`MISSKEY_OWNER_USER_ID` に設定します。**ID を設定したら `MISSKEY_OWNER_USERNAME` は使われません**（`wrangler.toml.example` の USERNAME 行はコメントアウト推奨）。ID が難しい検証環境だけ `MISSKEY_OWNER_USERNAME`（ローカル `host == null` のみ）でも可。ダミーの `owner_user_id` のまま `wrangler deploy` を実行してもデプロイ自体は成功しますが、`config(env)` が `fetch` 内で評価されるため、実際のリクエスト受信時に Worker が HTTP 500 エラーを返します。また、ボットのユーザー名が `komugi` 以外の場合は、二重メンション抑制が機能するよう `MISSKEY_BOT_USER_ID` と `MISSKEY_BOT_USERNAME` も実アカウントに合わせて更新してください。
+オーナーアカウントのユーザー ID を控え、`MISSKEY_OWNER_USER_ID` に設定します。**ID を設定したら `MISSKEY_OWNER_USERNAME` は使われません**（`wrangler.toml.example` の USERNAME 行はコメントアウト推奨）。ID が難しい検証環境だけ `MISSKEY_OWNER_USERNAME`（ローカル `host == null` のみ）でも可。ダミーの `owner_user_id` のまま `wrangler deploy` を実行してもデプロイ自体は成功しますが、`config(env)` が `fetch` 内で評価されるため、実際のリクエスト受信時に Worker が HTTP 500 エラーを返します。また、二重メンション抑制と自己除外のため、`MISSKEY_BOT_USER_ID` にボットの実ユーザー ID を設定してください。`MISSKEY_BOT_USER_ID` に実 ID を設定した場合、`MISSKEY_BOT_USERNAME` は無視されます（`MISSKEY_OWNER_USER_ID` と同じ扱い）。`MISSKEY_BOT_USER_ID` をプレースホルダーの `bot_user_id` のままにする場合だけ、`MISSKEY_BOT_USERNAME` をボットの実ユーザー名に合わせて更新してください。
 
 ## 2. Cloudflare Worker（relay）
 
@@ -44,7 +44,7 @@ npx wrangler deploy
 | `ALLOW_MUTUAL_FOLLOWS` | `"true"` で相互フォローのみ追加許可（オフ推奨） |
 | `ENABLE_ACK_REACTION` | `"true"` で受信ノートに 👀（要 `MISSKEY_TOKEN`） |
 
-`wrangler.toml` の KV バインディング `RATE_LIMIT` を有効化すると、相互フォローの日次上限（10件/ユーザー/JST日、転送成功時のみカウント）の管理に加えて、同一 `noteId` の重複配信を 5 分間抑制します。
+`wrangler.toml` の KV バインディング `RATE_LIMIT` を有効化すると、相互フォローの日次上限（10件/ユーザー/JST日。転送前に枠を確保し、転送先が失敗したときは返却）を適用し、同一 `noteId` の重複配信を KV で 5 分間ベストエフォート抑制します（同一 isolate 内の同時重複抑制と併用）。
 
 ## 3. Grok Bot Webhook Routine
 
