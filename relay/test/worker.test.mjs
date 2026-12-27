@@ -491,6 +491,97 @@ test("upstream 502 does not consume mutual follower daily slot", async () => {
   assert.equal(kv._data.get(dailyRateKey(stranger.id)), "1");
 });
 
+test("fast 502 followed by immediate retry stays under KV 1-write-per-second limit", async () => {
+  let currentNow = Date.parse("2026-12-27T10:00:00.000Z");
+  const nowMock = mock.method(Date, "now", () => currentNow);
+  const inner = fakeKv();
+  const lastWriteMs = new Map();
+  const strictKv = {
+    get: (key, type) => inner.get(key, type),
+    async put(key, value) {
+      const prev = lastWriteMs.get(key);
+      if (prev != null && currentNow - prev < 1000) {
+        throw new Error("429 Too Many Requests: 1 write per second");
+      }
+      lastWriteMs.set(key, currentNow);
+      return inner.put(key, value);
+    },
+    async delete(key) {
+      const prev = lastWriteMs.get(key);
+      if (prev != null && currentNow - prev < 1000) {
+        throw new Error("429 Too Many Requests: 1 write per second");
+      }
+      lastWriteMs.set(key, currentNow);
+      return inner.delete(key);
+    },
+    _data: inner._data,
+  };
+
+  try {
+    const rateKey = dailyRateKey(stranger.id, currentNow);
+    inner._data.set(rateKey, "9");
+    const env = {
+      ...baseEnv,
+      ALLOW_MUTUAL_FOLLOWS: "true",
+      MISSKEY_TOKEN: "ms-token",
+      RATE_LIMIT: strictKv,
+    };
+
+    grokStatus = 502;
+    const failed = await post(notePayload({ user: stranger, id: "kv-429-retry" }), env);
+    assert.equal(failed.status, 502);
+    assert.equal(inner._data.get(rateKey), "9");
+    assert.equal(inner._data.get("seen-note:kv-429-retry"), undefined);
+    assert.equal(lastWriteMs.size, 0);
+
+    currentNow += 50;
+    grokStatus = 200;
+    const retried = await post(notePayload({ user: stranger, id: "kv-429-retry" }), env);
+    assert.equal(retried.status, 200);
+    assert.deepEqual(await retried.json(), { ok: true, forwarded: true, upstreamStatus: 200 });
+    assert.equal(inner._data.get(rateKey), "10");
+    assert.equal(inner._data.get("seen-note:kv-429-retry"), "1");
+  } finally {
+    nowMock.mock.restore();
+  }
+});
+
+test("in-flight 502 crossing JST midnight leaves next day quota untouched", async () => {
+  let currentNow = Date.parse("2026-12-27T14:59:59.900Z");
+  const afterMidnight = Date.parse("2026-12-27T15:00:00.200Z");
+  const nowMock = mock.method(Date, "now", () => currentNow);
+  const kv = fakeKv();
+  const prevDayKey = dailyRateKey(stranger.id, currentNow);
+  const nextDayKey = dailyRateKey(stranger.id, afterMidnight);
+  assert.notEqual(prevDayKey, nextDayKey);
+  kv._data.set(nextDayKey, "1");
+
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    if (String(url).endsWith("/users/relation")) {
+      return Response.json([{ isFollowing: true, isFollowed: true }]);
+    }
+    currentNow = afterMidnight;
+    return new Response("bad gateway", { status: 502 });
+  };
+
+  try {
+    const env = {
+      ...baseEnv,
+      ALLOW_MUTUAL_FOLLOWS: "true",
+      MISSKEY_TOKEN: "ms-token",
+      RATE_LIMIT: kv,
+    };
+    const res = await post(notePayload({ user: stranger, id: "midnight-502" }), env);
+    assert.equal(res.status, 502);
+    assert.equal(kv._data.get(prevDayKey), undefined);
+    assert.equal(kv._data.get(nextDayKey), "1");
+    assert.equal(await hasDailySlot(kv, stranger.id, Date.parse("2026-12-27T14:59:59.900Z")), true);
+  } finally {
+    nowMock.mock.restore();
+  }
+});
+
 test("concurrent mutual requests cannot bypass daily limit", async () => {
   const kv = fakeKv();
   await kv.put(dailyRateKey(stranger.id), "9");

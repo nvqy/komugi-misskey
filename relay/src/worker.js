@@ -19,6 +19,7 @@ const JST_DAY = new Intl.DateTimeFormat("sv-SE", {
   day: "2-digit",
 });
 const dailyRateLocks = new Map();
+const inFlightDailySlots = new Map();
 const inFlightNotes = new Set();
 
 async function withKeyLock(map, key, fn) {
@@ -301,7 +302,7 @@ function parseKvCount(raw) {
 export async function hasDailySlot(storage, userId, now = Date.now()) {
   const key = dailyRateKey(userId, now);
   try {
-    return parseKvCount(await storage.get(key)) < DAILY_LIMIT;
+    return parseKvCount(await storage.get(key)) + (inFlightDailySlots.get(key) ?? 0) < DAILY_LIMIT;
   } catch (e) {
     console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
     return false;
@@ -312,9 +313,9 @@ export async function takeDailySlot(storage, userId, now = Date.now()) {
   const key = dailyRateKey(userId, now);
   return withKeyLock(dailyRateLocks, key, async () => {
     try {
-      const current = parseKvCount(await storage.get(key));
-      if (current >= DAILY_LIMIT) return false;
-      await storage.put(key, String(current + 1), { expirationTtl: 86_400 });
+      const committed = parseKvCount(await storage.get(key));
+      if (committed + (inFlightDailySlots.get(key) ?? 0) >= DAILY_LIMIT) return false;
+      await storage.put(key, String(committed + 1), { expirationTtl: 86_400 });
       return true;
     } catch (e) {
       console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
@@ -323,22 +324,42 @@ export async function takeDailySlot(storage, userId, now = Date.now()) {
   });
 }
 
-export async function releaseDailySlot(storage, userId, now = Date.now()) {
+async function reserveDailySlot(storage, userId, now = Date.now()) {
   const key = dailyRateKey(userId, now);
   return withKeyLock(dailyRateLocks, key, async () => {
     try {
-      const current = parseKvCount(await storage.get(key));
-      if (current <= 1) {
-        if (typeof storage.delete === "function") {
-          await storage.delete(key);
-        } else {
-          await storage.put(key, "0", { expirationTtl: 86_400 });
-        }
-      } else {
-        await storage.put(key, String(current - 1), { expirationTtl: 86_400 });
-      }
+      const committed = parseKvCount(await storage.get(key));
+      const reserved = inFlightDailySlots.get(key) ?? 0;
+      if (committed + reserved >= DAILY_LIMIT) return null;
+      inFlightDailySlots.set(key, reserved + 1);
+      let settled = false;
+      return {
+        key,
+        async settle(commit) {
+          if (settled) return;
+          settled = true;
+          await withKeyLock(dailyRateLocks, key, async () => {
+            try {
+              if (commit === true) {
+                const current = parseKvCount(await storage.get(key));
+                await storage.put(key, String(current + 1), { expirationTtl: 86_400 });
+              }
+            } catch (e) {
+              console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
+            } finally {
+              const next = (inFlightDailySlots.get(key) ?? 0) - 1;
+              if (next <= 0) {
+                inFlightDailySlots.delete(key);
+              } else {
+                inFlightDailySlots.set(key, next);
+              }
+            }
+          });
+        },
+      };
     } catch (e) {
       console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
+      return null;
     }
   });
 }
@@ -357,16 +378,6 @@ async function markSeenNote(storage, noteId) {
     await storage.put(`${SEEN_NOTE_PREFIX}${noteId}`, "1", { expirationTtl: SEEN_NOTE_TTL_SECONDS });
   } catch (e) {
     console.warn(JSON.stringify({ error: "dedup-storage-write", detail: String(e) }));
-  }
-}
-
-async function unmarkSeenNote(storage, noteId) {
-  try {
-    if (typeof storage.delete === "function") {
-      await storage.delete(`${SEEN_NOTE_PREFIX}${noteId}`);
-    }
-  } catch (e) {
-    console.warn(JSON.stringify({ error: "dedup-storage-delete", detail: String(e) }));
   }
 }
 
@@ -457,8 +468,8 @@ async function maybeAck(cfg, noteId, ctx) {
   ctx.waitUntil(work);
 }
 
-export async function authorizeActor(user, cfg) {
-  if (isOwner(user, cfg)) return { allowed: true, reservedDailySlot: false };
+export async function authorizeActor(user, cfg, now = Date.now()) {
+  if (isOwner(user, cfg)) return { allowed: true, reservation: null };
 
   if (!cfg.allowMutual) {
     return { allowed: false, reason: "not-owner" };
@@ -487,12 +498,12 @@ export async function authorizeActor(user, cfg) {
   }
 
   if (!cfg.rateLimit) {
-    return { allowed: true, reservedDailySlot: false };
+    return { allowed: true, reservation: null };
   }
 
-  const slot = await takeDailySlot(cfg.rateLimit, user.id);
-  if (!slot) return { allowed: false, reason: "rate-limited" };
-  return { allowed: true, reservedDailySlot: true };
+  const reservation = await reserveDailySlot(cfg.rateLimit, user.id, now);
+  if (!reservation) return { allowed: false, reason: "rate-limited" };
+  return { allowed: true, reservation };
 }
 
 export async function processNoteEvent(cfg, payload, ctx) {
@@ -530,26 +541,28 @@ export async function processNoteEvent(cfg, payload, ctx) {
       return ignored(auth.reason);
     }
 
-    if (cfg.rateLimit) await markSeenNote(cfg.rateLimit, note.id);
+    try {
+      const normalized = normalizeNoteEvent(payload, cfg.misskey, { isOwner: isOwner(user, cfg) });
+      const res = await forwardToGrokBot(cfg, normalized);
+      console.log(
+        JSON.stringify({
+          eventType: payload.type,
+          noteId: note.id,
+          userId: user.id,
+          grokbStatus: res.status,
+        }),
+      );
 
-    const normalized = normalizeNoteEvent(payload, cfg.misskey, { isOwner: isOwner(user, cfg) });
-    const res = await forwardToGrokBot(cfg, normalized);
-    console.log(
-      JSON.stringify({
-        eventType: payload.type,
-        noteId: note.id,
-        userId: user.id,
-        grokbStatus: res.status,
-      }),
-    );
+      if (auth.reservation) await auth.reservation.settle(res.ok);
 
-    if (res.ok) {
-      await maybeAck(cfg, note.id, ctx);
-    } else {
-      if (auth.reservedDailySlot) await releaseDailySlot(cfg.rateLimit, user.id);
-      if (cfg.rateLimit) await unmarkSeenNote(cfg.rateLimit, note.id);
+      if (res.ok) {
+        if (cfg.rateLimit) await markSeenNote(cfg.rateLimit, note.id);
+        await maybeAck(cfg, note.id, ctx);
+      }
+      return grokRelayResponse(res);
+    } finally {
+      if (auth.reservation) await auth.reservation.settle(false);
     }
-    return grokRelayResponse(res);
   } finally {
     inFlightNotes.delete(note.id);
   }
