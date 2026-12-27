@@ -50,7 +50,7 @@ def _send(req, retries=3):
                 body = e.read().decode("utf-8", "replace")
             finally:
                 e.close()
-            if e.code == 429 and i < retries - 1:
+            if e.code in {429, 502, 503, 504} and i < retries - 1:
                 time.sleep(2 ** (i + 1))
                 continue
             err_code = None
@@ -242,14 +242,25 @@ def cmd_react(note_id, reaction):
     rx = (reaction or "").strip()
     if not nid or not rx:
         sys.exit("error: react requires note_id and reaction")
-    return api("notes/reactions/create", {"noteId": nid, "reaction": rx}) or {"ok": True}
+    try:
+        return api("notes/reactions/create", {"noteId": nid, "reaction": rx}) or {"ok": True}
+    except ApiError as err:
+        if err.code == "ALREADY_REACTED":
+            cmd_unreact(nid)
+            return api("notes/reactions/create", {"noteId": nid, "reaction": rx}) or {"ok": True}
+        raise
 
 
 def cmd_unreact(note_id):
     nid = (note_id or "").strip()
     if not nid:
         sys.exit("error: unreact requires note_id")
-    return api("notes/reactions/delete", {"noteId": nid}) or {"ok": True, "noteId": nid}
+    try:
+        return api("notes/reactions/delete", {"noteId": nid}) or {"ok": True, "noteId": nid}
+    except ApiError as err:
+        if err.code == "NOT_REACTED":
+            return {"ok": True, "noteId": nid}
+        raise
 
 
 def cmd_thread(note_id, raw):

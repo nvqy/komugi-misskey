@@ -189,6 +189,36 @@ class Subcommands(unittest.TestCase):
             send.assert_called_once()
             self.assertEqual(send.call_args.kwargs.get("retries"), 1)
 
+    def test_cmd_unreact_idempotent_on_not_reacted(self):
+        err = mk.ApiError("not reacted", status=400, code="NOT_REACTED")
+        with patch.object(mk, "api", side_effect=err):
+            self.assertEqual(mk.cmd_unreact("note1"), {"ok": True, "noteId": "note1"})
+        other = mk.ApiError("no such note", status=404, code="NO_SUCH_NOTE")
+        with patch.object(mk, "api", side_effect=other):
+            with self.assertRaises(mk.ApiError) as ctx:
+                mk.cmd_unreact("note1")
+        self.assertEqual(ctx.exception.code, "NO_SUCH_NOTE")
+
+    def test_cmd_react_replaces_existing_reaction_on_already_reacted(self):
+        already = mk.ApiError("already reacted", status=400, code="ALREADY_REACTED")
+        with patch.object(mk, "api", side_effect=[already, None, None]) as api:
+            res = mk.cmd_react("note1", "🔥")
+        self.assertEqual(res, {"ok": True})
+        self.assertEqual(
+            [c.args for c in api.call_args_list],
+            [
+                ("notes/reactions/create", {"noteId": "note1", "reaction": "🔥"}),
+                ("notes/reactions/delete", {"noteId": "note1"}),
+                ("notes/reactions/create", {"noteId": "note1", "reaction": "🔥"}),
+            ],
+        )
+        other = mk.ApiError("no such note", status=404, code="NO_SUCH_NOTE")
+        with patch.object(mk, "api", side_effect=other) as api:
+            with self.assertRaises(mk.ApiError) as ctx:
+                mk.cmd_react("note1", "🔥")
+        self.assertEqual(ctx.exception.code, "NO_SUCH_NOTE")
+        api.assert_called_once()
+
     def test_thread_includes_target_note_and_chronological_ancestors(self):
         ancestors = [{"id": "root", "createdAt": "2026-01-01", "user": {"username": "owner"}, "text": "root"}]
         note = {"id": "leaf", "createdAt": "2026-01-02", "user": {"username": "komugi"}, "text": "leaf"}
@@ -477,6 +507,53 @@ class ApiError(unittest.TestCase):
                 mk._send(req, retries=1)
         self.assertEqual(ctx.exception.status, 400)
         self.assertEqual(ctx.exception.code, "NOT_REACTED")
+
+    def test_read_endpoint_retries_transient_5xx(self):
+        class FakeResp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self):
+                return b'{"id": "n1"}'
+
+        env = {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "t"}
+        for status in (502, 503, 504):
+            with self.subTest(status=status):
+                err = mk.urllib.error.HTTPError(
+                    "https://misskey.example.com/api/notes/show",
+                    status,
+                    "Error",
+                    {},
+                    io.BytesIO(b"gateway error"),
+                )
+                with patch.dict(mk.os.environ, env):
+                    with patch.object(mk.urllib.request, "urlopen", side_effect=[err, FakeResp()]) as urlopen:
+                        with patch.object(mk.time, "sleep") as sleep:
+                            res = mk.api("notes/show", {"noteId": "n1"})
+                self.assertEqual(res, {"id": "n1"})
+                self.assertEqual(urlopen.call_count, 2)
+                sleep.assert_called_once_with(2)
+
+    def test_write_endpoint_does_not_retry_transient_5xx(self):
+        env = {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "t"}
+        for status in (502, 503, 504):
+            with self.subTest(status=status):
+                err = mk.urllib.error.HTTPError(
+                    "https://misskey.example.com/api/notes/create",
+                    status,
+                    "Error",
+                    {},
+                    io.BytesIO(b"gateway error"),
+                )
+                with patch.dict(mk.os.environ, env):
+                    with patch.object(mk.urllib.request, "urlopen", side_effect=[err]) as urlopen:
+                        with patch.object(mk.time, "sleep") as sleep:
+                            with self.assertRaises(mk.ApiError) as ctx:
+                                mk.api("notes/create", {"text": "hi"})
+                self.assertEqual(ctx.exception.status, status)
+                self.assertEqual(urlopen.call_count, 1)
+                sleep.assert_not_called()
 
 
 if __name__ == "__main__":
