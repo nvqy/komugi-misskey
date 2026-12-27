@@ -14,15 +14,44 @@ import urllib.request
 
 UA = "komugi-misskey-cli/1.0"
 VISIBILITY_LEVELS = ("public", "home", "followers", "specified")
+LINE_BREAKS = ("\r", "\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
 
 
 def host():
-    h = os.environ.get("MISSKEY_HOST", "").strip().rstrip("/")
-    if not h:
+    raw = os.environ.get("MISSKEY_HOST", "").strip()
+    if not raw:
         sys.exit("error: set MISSKEY_HOST (e.g. https://misskey.example.com)")
-    if not h.startswith("http://") and not h.startswith("https://"):
+    h = raw
+    low = h.lower()
+    if not (low.startswith("http://") or low.startswith("https://")):
+        if "://" in h:
+            sys.exit(f"error: invalid MISSKEY_HOST: {raw!r}")
+        if ":" in h and not h.startswith("["):
+            _, _, rest = h.partition(":")
+            port_part = rest[:-1] if rest.endswith("/") else rest
+            if not port_part.isdigit():
+                sys.exit(f"error: invalid MISSKEY_HOST: {raw!r}")
         h = "https://" + h
-    return h
+    try:
+        parsed = urllib.parse.urlsplit(h)
+        port = parsed.port
+    except ValueError:
+        sys.exit(f"error: invalid MISSKEY_HOST: {raw!r}")
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or not parsed.hostname
+        or any(ch.isspace() for ch in parsed.netloc)
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in ("", "/")
+    ):
+        sys.exit(f"error: invalid MISSKEY_HOST: {raw!r}")
+    hostname = parsed.hostname.lower()
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
+    netloc = f"{host_part}:{port}" if port is not None else host_part
+    return f"{parsed.scheme.lower()}://{netloc}"
 
 
 def token():
@@ -33,10 +62,10 @@ def token():
 
 
 class ApiError(SystemExit):
-    def __init__(self, message, status=None, code=None):
+    def __init__(self, message, status=None, error_code=None):
         super().__init__(message)
         self.status = status
-        self.code = code
+        self.error_code = error_code
 
 
 def _send(req, retries=3):
@@ -64,7 +93,7 @@ def _send(req, retries=3):
             raise ApiError(
                 f"HTTP {e.code} {req.full_url}: {json.dumps(err, ensure_ascii=False)}",
                 status=e.code,
-                code=err_code,
+                error_code=err_code,
             )
         except (urllib.error.URLError, TimeoutError) as e:
             if i < retries - 1:
@@ -125,7 +154,10 @@ def resolve_user(acct):
 def inline_text(s):
     if not s:
         return ""
-    return str(s).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n")
+    text = str(s).replace("\r\n", "\n")
+    for ch in LINE_BREAKS:
+        text = text.replace(ch, "\\n")
+    return text
 
 
 def fmt_user_acct(user):
@@ -169,12 +201,6 @@ def fmt_note_scope(n):
 def fmt_file_details(n):
     files = n.get("files")
     if not isinstance(files, list) or not files:
-        return ""
-    has_meta = any(
-        isinstance(f, dict) and ((f.get("type") or "") or (f.get("comment") or ""))
-        for f in files
-    )
-    if not has_meta:
         return ""
     details = []
     for f in files:
@@ -295,9 +321,8 @@ def cmd_react(note_id, reaction):
     try:
         return api("notes/reactions/create", {"noteId": nid, "reaction": rx}) or {"ok": True}
     except ApiError as err:
-        if err.code == "ALREADY_REACTED":
-            cmd_unreact(nid)
-            return api("notes/reactions/create", {"noteId": nid, "reaction": rx}) or {"ok": True}
+        if err.error_code == "ALREADY_REACTED":
+            return {"ok": True}
         raise
 
 
@@ -308,7 +333,7 @@ def cmd_unreact(note_id):
     try:
         return api("notes/reactions/delete", {"noteId": nid}) or {"ok": True, "noteId": nid}
     except ApiError as err:
-        if err.code == "NOT_REACTED":
+        if err.error_code == "NOT_REACTED":
             return {"ok": True, "noteId": nid}
         raise
 

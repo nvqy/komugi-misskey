@@ -2,6 +2,8 @@ import importlib.util
 import io
 import json
 import pathlib
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -39,6 +41,36 @@ class EnvGuards(unittest.TestCase):
         finally:
             if saved is not None:
                 env["MISSKEY_HOST"] = saved
+
+    def test_host_normalizes_valid_origins(self):
+        cases = [
+            ("HTTPS://Misskey.Example.com/", "https://misskey.example.com"),
+            ("localhost:3000", "https://localhost:3000"),
+            ("http://LOCALHOST:3000/", "http://localhost:3000"),
+            ("misskey.example.com/", "https://misskey.example.com"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                with patch.dict(mk.os.environ, {"MISSKEY_HOST": raw}):
+                    self.assertEqual(mk.host(), expected)
+
+    def test_host_rejects_invalid_origins(self):
+        bad_hosts = [
+            "https:/misskey.example.com",
+            "ftp://misskey.example.com",
+            "ftp:misskey.example.com",
+            "https://user:pass@misskey.example.com",
+            "https://misskey.example.com/subpath",
+            "misskey.example.com/subpath",
+            "https://misskey.example.com?a=1",
+            "https://misskey.example.com#frag",
+        ]
+        for raw in bad_hosts:
+            with self.subTest(raw=raw):
+                with patch.dict(mk.os.environ, {"MISSKEY_HOST": raw}):
+                    with self.assertRaises(SystemExit) as ctx:
+                        mk.host()
+                    self.assertIn("invalid MISSKEY_HOST", str(ctx.exception))
 
 
 class TimelineGuard(unittest.TestCase):
@@ -190,33 +222,26 @@ class Subcommands(unittest.TestCase):
             self.assertEqual(send.call_args.kwargs.get("retries"), 1)
 
     def test_cmd_unreact_idempotent_on_not_reacted(self):
-        err = mk.ApiError("not reacted", status=400, code="NOT_REACTED")
+        err = mk.ApiError("not reacted", status=400, error_code="NOT_REACTED")
         with patch.object(mk, "api", side_effect=err):
             self.assertEqual(mk.cmd_unreact("note1"), {"ok": True, "noteId": "note1"})
-        other = mk.ApiError("no such note", status=404, code="NO_SUCH_NOTE")
+        other = mk.ApiError("no such note", status=404, error_code="NO_SUCH_NOTE")
         with patch.object(mk, "api", side_effect=other):
             with self.assertRaises(mk.ApiError) as ctx:
                 mk.cmd_unreact("note1")
-        self.assertEqual(ctx.exception.code, "NO_SUCH_NOTE")
+        self.assertEqual(ctx.exception.error_code, "NO_SUCH_NOTE")
 
-    def test_cmd_react_replaces_existing_reaction_on_already_reacted(self):
-        already = mk.ApiError("already reacted", status=400, code="ALREADY_REACTED")
-        with patch.object(mk, "api", side_effect=[already, None, None]) as api:
+    def test_cmd_react_idempotent_on_already_reacted(self):
+        already = mk.ApiError("already reacted", status=400, error_code="ALREADY_REACTED")
+        with patch.object(mk, "api", side_effect=already) as api:
             res = mk.cmd_react("note1", "🔥")
         self.assertEqual(res, {"ok": True})
-        self.assertEqual(
-            [c.args for c in api.call_args_list],
-            [
-                ("notes/reactions/create", {"noteId": "note1", "reaction": "🔥"}),
-                ("notes/reactions/delete", {"noteId": "note1"}),
-                ("notes/reactions/create", {"noteId": "note1", "reaction": "🔥"}),
-            ],
-        )
-        other = mk.ApiError("no such note", status=404, code="NO_SUCH_NOTE")
+        api.assert_called_once_with("notes/reactions/create", {"noteId": "note1", "reaction": "🔥"})
+        other = mk.ApiError("no such note", status=404, error_code="NO_SUCH_NOTE")
         with patch.object(mk, "api", side_effect=other) as api:
             with self.assertRaises(mk.ApiError) as ctx:
                 mk.cmd_react("note1", "🔥")
-        self.assertEqual(ctx.exception.code, "NO_SUCH_NOTE")
+        self.assertEqual(ctx.exception.error_code, "NO_SUCH_NOTE")
         api.assert_called_once()
 
     def test_thread_includes_target_note_and_chronological_ancestors(self):
@@ -488,6 +513,31 @@ class NoteFormatting(unittest.TestCase):
         )
         self.assertIn("[poll] [choices: Option A\\nfake / Option B]", rendered)
 
+    def test_inline_text_escapes_unicode_and_ascii_line_breaks(self):
+        note = {
+            "id": "n_uni",
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "user": {"username": "alice"},
+            "text": "a\u2028b\u2029c\x85d\ve\ff\x1cg\x1dh\x1ei",
+        }
+        rendered = mk.fmt_note(note)
+        self.assertEqual(len(rendered.splitlines()), 1)
+        self.assertIn("a\\nb\\nc\\nd\\ne\\nf\\ng\\nh\\ni", rendered)
+
+    def test_single_name_only_file_renders_file_details(self):
+        note = {
+            "id": "n_name",
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "user": {"username": "alice"},
+            "text": "attached",
+            "files": [{"id": "f1", "name": "doc.pdf"}],
+        }
+        rendered = mk.fmt_note(note)
+        self.assertEqual(
+            rendered,
+            "n_name 2026-01-01T00:00:00 @alice: attached [files: 1] [file-details: doc.pdf]",
+        )
+
     def test_files_without_meta_and_empty_poll_emit_no_extra_tags(self):
         note = {
             "id": "n_plain_meta",
@@ -534,10 +584,24 @@ class UserResolution(unittest.TestCase):
 
 
 class ApiError(unittest.TestCase):
-    def test_http_error_has_status(self):
+    def test_http_error_has_status_and_preserves_system_exit_code(self):
         err = mk.ApiError("boom", status=500)
         self.assertEqual(err.status, 500)
-        self.assertIsNone(err.code)
+        self.assertEqual(err.code, "boom")
+        self.assertIsNone(err.error_code)
+
+    def test_uncaught_api_error_without_error_code_exits_nonzero_with_stderr(self):
+        mk_path = pathlib.Path(__file__).parent.parent / "mk.py"
+        script = (
+            "import importlib.util; "
+            f"spec = importlib.util.spec_from_file_location('mk', {str(mk_path)!r}); "
+            "mk = importlib.util.module_from_spec(spec); "
+            "spec.loader.exec_module(mk); "
+            "raise mk.ApiError('network boom')"
+        )
+        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("network boom", proc.stderr)
 
     def test_send_extracts_misskey_error_code(self):
         req = mk.urllib.request.Request("https://misskey.example.com/api/notes/reactions/delete", method="POST")
@@ -547,7 +611,7 @@ class ApiError(unittest.TestCase):
             with self.assertRaises(mk.ApiError) as ctx:
                 mk._send(req, retries=1)
         self.assertEqual(ctx.exception.status, 400)
-        self.assertEqual(ctx.exception.code, "NOT_REACTED")
+        self.assertEqual(ctx.exception.error_code, "NOT_REACTED")
 
     def test_read_endpoint_retries_transient_5xx(self):
         class FakeResp:
