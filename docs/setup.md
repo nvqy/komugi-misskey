@@ -35,7 +35,7 @@ npx wrangler deploy
 | `GROKBOT_WEBHOOK_URL` | Grok Bot Webhook Routine の URL |
 | `GROKBOT_WEBHOOK_SECRET` | Routine の Bearer シークレット |
 | `MISSKEY_HOOK_SECRET` | Misskey Webhook シークレット |
-| `MISSKEY_HOST` | `https://misskey.example.com`（オリジン形式に正規化されます） |
+| `MISSKEY_HOST` | `https://misskey.example.com`。スキーム省略時の `https://` 補完・大小文字・末尾の `/` 1つだけをオリジン形式（スキーム + ホスト [+ ポート]）に正規化し、パス・クエリ・フラグメント・認証情報を含む値はエラー |
 | `MISSKEY_OWNER_USER_ID` | オーナーのユーザー ID（デフォルトでこの人だけ起動） |
 | `MISSKEY_OWNER_USERNAME` | （任意）ID 未設定時のみ、ローカルユーザー名でオーナー判定 |
 | `MISSKEY_BOT_USER_ID` | ボットのユーザー ID（二重 Webhook 抑制・自己除外に推奨） |
@@ -44,7 +44,7 @@ npx wrangler deploy
 | `ALLOW_MUTUAL_FOLLOWS` | `"true"` で相互フォローのみ追加許可（オフ推奨） |
 | `ENABLE_ACK_REACTION` | `"true"` で受信ノートに 👀（要 `MISSKEY_TOKEN`） |
 
-`wrangler.toml` の KV バインディング `RATE_LIMIT` を有効化すると、相互フォローの日次上限（10件/ユーザー/JST日）と、同一 `noteId` の 5 分間の重複配信抑制が有効になります。同一 Worker isolate 内で同じ `noteId` が同時に届いた場合は、メモリ上の `inFlightNotes` で重複配信を除外します。`RATE_LIMIT` KV は転送前に枠を確保して転送先が失敗したときに返却し、異常終了で返却されなかった枠や重複抑制の記録は TTL（日次上限は 24 時間、重複抑制は 5 分）で失効します。Cloudflare KV にはアトミックな Compare-And-Swap がなく結果整合性で動作するため、日次上限と 5 分間の重複配信抑制は KV ベースではベストエフォートになります（同一の `RATE_LIMIT` バインディングインスタンスを共有するリクエスト間ではメモリ上の `attemptId` 追跡も併用します）。
+`wrangler.toml` の KV バインディング `RATE_LIMIT` を有効化すると、相互フォローの日次上限（10件/ユーザー/JST日）と、同一 `noteId` の 5 分間の重複配信抑制が有効になります。同一 Worker isolate 内で同じ `noteId` が同時に届いた場合は、メモリ上の `inFlightNotes` で重複配信を除外します。複数配信をまたぐ転送後 5 分間の重複配信抑制は、送信者認可の後に `RATE_LIMIT` KV で適用します。相互フォローの日次上限は転送前に `RATE_LIMIT` KV で枠を確保し、転送先が失敗したときに返却します。異常終了で返却されなかった枠や重複配信抑制の記録は TTL（日次上限は 24 時間、重複配信抑制は 5 分）で失効します。Cloudflare KV にはアトミックな Compare-And-Swap がなく結果整合性で動作するため、KV ベースの日次上限と 5 分間の重複配信抑制はベストエフォートになります。相互フォローの日次上限では、この KV 制御に加えて Worker isolate メモリ上の `attemptId` 追跡も併用します。
 
 ## 3. Grok Bot Webhook Routine
 
@@ -84,4 +84,4 @@ python3 cli/mk.py tl -n 5
 2. Worker ログで Grok Bot への転送を確認。
 3. Grok Bot が Routine で起動し、返信またはリアクションされることを確認。
 
-相互フォロー以外のユーザーからのメンションは HTTP 200 `{ "ok": true, "ignored": true, "reason": "not-owner" }` となり、Misskey は再送しません。
+`ALLOW_MUTUAL_FOLLOWS=false`（既定）ではオーナー以外からのメンションが HTTP 200 `{ "ok": true, "ignored": true, "reason": "not-owner" }`、`ALLOW_MUTUAL_FOLLOWS=true` ではオーナー・相互フォロー以外からのメンションが HTTP 200 `{ "ok": true, "ignored": true, "reason": "not-mutual" }` となり、Misskey は再送しません。
