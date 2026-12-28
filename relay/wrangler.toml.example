@@ -9,7 +9,7 @@ GROKBOT_WEBHOOK_URL = "https://cursor.com/api/webhooks/YOUR_ROUTINE_ID"
 ALLOW_DM = "false"
 MISSKEY_HOST = "https://misskey.example.com"
 # 所有者のみが Grok Bot を起動（デフォルト）。相互フォロー許可は ALLOW_MUTUAL_FOLLOWS = "true"
-# 本番では実 ID を設定（ダミーのまま deploy すると Worker 起動時にエラー）
+# 本番では実 ID を設定（MISSKEY_OWNER_USERNAME も未設定またはダミーのまま deploy するとリクエスト受信時に HTTP 500 エラー）
 MISSKEY_OWNER_USER_ID = "owner_user_id"
 # ID を設定している場合は USERNAME は無視されます。ID のみ使うなら行ごとコメントアウト推奨。
 # MISSKEY_OWNER_USERNAME = "owner_user"
@@ -24,7 +24,7 @@ ENABLE_ACK_REACTION = "false"
 # 任意（ENABLE_ACK_REACTION=true または ALLOW_MUTUAL_FOLLOWS=true のとき）:
 #   MISSKEY_TOKEN           — ボットアカウントの API トークン
 
-# 相互フォロー＋日次レート制限（10件/ユーザー/JST日）を使う場合は KV をバインド:
+# 同一 noteId の重複抑止（5分間）および相互フォローの日次レート制限（10件/ユーザー/JST日）を有効にする場合は KV をバインド:
 # [[kv_namespaces]]
 # binding = "RATE_LIMIT"
 # id = "REPLACE_WITH_KV_NAMESPACE_ID"
