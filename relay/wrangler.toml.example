@@ -24,7 +24,7 @@ ENABLE_ACK_REACTION = "false"
 # 任意（ENABLE_ACK_REACTION=true または ALLOW_MUTUAL_FOLLOWS=true のとき）:
 #   MISSKEY_TOKEN           — ボットアカウントの API トークン
 
-# 相互フォロー＋日次レート制限（10件/ユーザー/JST日）を使う場合は KV をバインド:
+# 同一 noteId の重複抑止（5分間）および相互フォローの日次レート制限（10件/ユーザー/JST日）を有効にする場合は KV をバインド:
 # [[kv_namespaces]]
 # binding = "RATE_LIMIT"
 # id = "REPLACE_WITH_KV_NAMESPACE_ID"

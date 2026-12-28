@@ -1314,3 +1314,602 @@ test("isOwner and isBotOrSelf helpers", () => {
   assert.equal(isOwner(stranger, cfg), false);
   assert.equal(isBotOrSelf({ id: "bot-id", isBot: false }, cfg), true);
 });
+
+test("unauthorized actors do not write KV note claims or cancels", async () => {
+  const puts = [];
+  const inner = fakeKv();
+  const spyKv = {
+    get: (k, t) => inner.get(k, t),
+    async put(k, v, opts) {
+      puts.push(k);
+      return inner.put(k, v, opts);
+    },
+    delete: (k) => inner.delete(k),
+  };
+
+  const notOwnerRes = await post(notePayload({ user: stranger, id: "unauth-1" }), {
+    ...baseEnv,
+    RATE_LIMIT: spyKv,
+  });
+  assert.deepEqual(await notOwnerRes.json(), { ok: true, ignored: true, reason: "not-owner" });
+  assert.deepEqual(puts, []);
+
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    if (String(url).endsWith("/users/relation")) {
+      return Response.json([{ isFollowing: true, isFollowed: false }]);
+    }
+    return new Response("ok", { status: 200 });
+  };
+  const notMutualRes = await post(notePayload({ user: stranger, id: "unauth-2" }), {
+    ...baseEnv,
+    ALLOW_MUTUAL_FOLLOWS: "true",
+    MISSKEY_TOKEN: "ms-token",
+    RATE_LIMIT: spyKv,
+  });
+  assert.deepEqual(await notMutualRes.json(), { ok: true, ignored: true, reason: "not-mutual" });
+  assert.deepEqual(puts, []);
+});
+
+test("16+ transient 503 relation errors do not exhaust note claims before recovery", async () => {
+  const puts = [];
+  const inner = fakeKv();
+  const spyKv = {
+    get: (k, t) => inner.get(k, t),
+    async put(k, v, opts) {
+      puts.push(k);
+      return inner.put(k, v, opts);
+    },
+    delete: (k) => inner.delete(k),
+  };
+  let relationAvailable = false;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    if (String(url).endsWith("/users/relation")) {
+      if (!relationAvailable) return new Response("service unavailable", { status: 503 });
+      return Response.json([{ isFollowing: true, isFollowed: true }]);
+    }
+    return new Response("ok", { status: 200 });
+  };
+  const env = {
+    ...baseEnv,
+    ALLOW_MUTUAL_FOLLOWS: "true",
+    MISSKEY_TOKEN: "ms-token",
+    RATE_LIMIT: spyKv,
+  };
+
+  for (let i = 0; i < 20; i += 1) {
+    const res = await post(notePayload({ user: stranger, id: "rel-503-note" }), env);
+    assert.equal(res.status, 503);
+  }
+  assert.deepEqual(puts, []);
+
+  relationAvailable = true;
+  const recovered = await post(notePayload({ user: stranger, id: "rel-503-note" }), env);
+  assert.equal(recovered.status, 200);
+  assert.deepEqual(await recovered.json(), { ok: true, forwarded: true, upstreamStatus: 200 });
+  assert.equal(calls.filter((c) => c.url === env.GROKBOT_WEBHOOK_URL).length, 1);
+});
+
+test("authorizeActor direct caller still enforces mutual check and reserves daily quota", async () => {
+  const kv = fakeKv();
+  const now = Date.parse("2026-12-27T10:00:00.000Z");
+  await kv.put(dailyRateKey("direct-auth-u", now), "9");
+  const cfg = config({
+    ...baseEnv,
+    ALLOW_MUTUAL_FOLLOWS: "true",
+    MISSKEY_TOKEN: "ms-token",
+    RATE_LIMIT: kv,
+  });
+  const directUser = { id: "direct-auth-u", username: "directu", host: null, isBot: false };
+
+  const first = await authorizeActor(directUser, cfg, now);
+  assert.equal(first.allowed, true);
+  assert.ok(first.reservation);
+
+  const second = await authorizeActor(directUser, cfg, now);
+  assert.deepEqual(second, { allowed: false, reason: "rate-limited" });
+
+  await first.reservation.settle(true);
+  assert.equal(kv._data.get(dailyRateKey("direct-auth-u", now)), "10");
+});
+
+test("stale quota-base read on per-request wrapper does not overwrite quota-base or double-count claims", async () => {
+  for (const coldIsolate of [false, true]) {
+    let currentNow = Date.parse("2026-12-27T10:00:00.000Z");
+    const nowMock = mock.method(Date, "now", () => currentNow);
+    const backing = fakeKv();
+    const user = { id: `finding-a-${coldIsolate}`, username: "finda", host: null, isBot: false };
+    const rateKey = dailyRateKey(user.id, currentNow);
+    let hideBase = false;
+    const makeWrapper = () => ({
+      async get(key, type) {
+        if (hideBase && key.startsWith("quota-base:")) return null;
+        return backing.get(key, type);
+      },
+      put: (k, v, opts) => backing.put(k, v, opts),
+      delete: (k) => backing.delete(k),
+    });
+
+    try {
+      const targetWorker = coldIsolate
+        ? (await import(`../src/worker.js?finding-a-seed`)).default
+        : worker;
+      const runReq = (w, id) =>
+        w.fetch(
+          new Request("https://relay.example.com/", {
+            method: "POST",
+            headers: { "X-Misskey-Hook-Secret": "hook-secret", "Content-Type": "application/json" },
+            body: notePayload({ user, id }),
+          }),
+          {
+            ...baseEnv,
+            ALLOW_MUTUAL_FOLLOWS: "true",
+            MISSKEY_TOKEN: "ms-token",
+            RATE_LIMIT: makeWrapper(),
+          },
+          { waitUntil() {} },
+        );
+
+      for (let i = 1; i <= 5; i += 1) {
+        const res = await runReq(targetWorker, `fa-${coldIsolate}-${i}`);
+        assert.deepEqual(await res.json(), { ok: true, forwarded: true, upstreamStatus: 200 });
+        currentNow += 1100;
+      }
+      assert.equal(backing._data.get(rateKey), "5");
+      const originalBase = backing._data.get(`quota-base:${rateKey}`);
+
+      hideBase = true;
+      const secondWorker = coldIsolate
+        ? (await import(`../src/worker.js?finding-a-cold`)).default
+        : worker;
+      const res6 = await runReq(secondWorker, `fa-${coldIsolate}-6`);
+      assert.deepEqual(await res6.json(), { ok: true, forwarded: true, upstreamStatus: 200 });
+      assert.equal(backing._data.get(`quota-base:${rateKey}`), originalBase);
+
+      hideBase = false;
+      for (let i = 7; i <= 10; i += 1) {
+        currentNow += 1100;
+        const res = await runReq(secondWorker, `fa-${coldIsolate}-${i}`);
+        assert.deepEqual(await res.json(), { ok: true, forwarded: true, upstreamStatus: 200 });
+      }
+      assert.equal(backing._data.get(rateKey), "10");
+
+      currentNow += 1100;
+      const res11 = await runReq(secondWorker, `fa-${coldIsolate}-11`);
+      assert.deepEqual(await res11.json(), { ok: true, ignored: true, reason: "rate-limited" });
+    } finally {
+      nowMock.mock.restore();
+    }
+  }
+});
+
+test("settled quota commit persists across per-request wrappers under stale reads without bleeding into separate fakeKv", async () => {
+  let currentNow = Date.parse("2026-12-27T10:00:00.000Z");
+  const nowMock = mock.method(Date, "now", () => currentNow);
+  const backing = throttledKv(() => currentNow);
+  const user = { id: "finding-b-user", username: "findb", host: null, isBot: false };
+  const rateKey = dailyRateKey(user.id, currentNow);
+  backing._data.set(rateKey, "8");
+
+  let staleClaimsAndBase = false;
+  const makeWrapper = () => ({
+    async get(key, type) {
+      if (staleClaimsAndBase && (key.startsWith("quota-claim:") || key.startsWith("quota-base:"))) {
+        return null;
+      }
+      return backing.get(key, type);
+    },
+    put: (k, v, opts) => backing.put(k, v, opts),
+    delete: (k) => backing.delete(k),
+  });
+
+  const envWithWrapper = () => ({
+    ...baseEnv,
+    ALLOW_MUTUAL_FOLLOWS: "true",
+    MISSKEY_TOKEN: "ms-token",
+    RATE_LIMIT: makeWrapper(),
+  });
+
+  try {
+    const r1 = await post(notePayload({ user, id: "fb-1" }), envWithWrapper());
+    assert.deepEqual(await r1.json(), { ok: true, forwarded: true, upstreamStatus: 200 });
+    assert.equal(backing._data.get(rateKey), "9");
+
+    currentNow += 50;
+    const r2 = await post(notePayload({ user, id: "fb-2" }), envWithWrapper());
+    assert.deepEqual(await r2.json(), { ok: true, forwarded: true, upstreamStatus: 200 });
+    assert.equal(backing._data.get(rateKey), "9");
+    const claim2Value = backing._data.get(`quota-claim:${rateKey}:2`);
+    assert.ok(claim2Value);
+
+    currentNow += 1100;
+    staleClaimsAndBase = true;
+    const r3 = await post(notePayload({ user, id: "fb-3" }), envWithWrapper());
+    assert.deepEqual(await r3.json(), { ok: true, ignored: true, reason: "rate-limited" });
+    assert.equal(backing._data.get(`quota-claim:${rateKey}:2`), claim2Value);
+
+    const separateKv = fakeKv();
+    const separateRes = await post(notePayload({ user, id: "fb-separate-kv" }), {
+      ...baseEnv,
+      ALLOW_MUTUAL_FOLLOWS: "true",
+      MISSKEY_TOKEN: "ms-token",
+      RATE_LIMIT: separateKv,
+    });
+    assert.deepEqual(await separateRes.json(), { ok: true, forwarded: true, upstreamStatus: 200 });
+    assert.equal(separateKv._data.get(rateKey), "1");
+  } finally {
+    nowMock.mock.restore();
+  }
+});
+
+test("takeDailySlot reconciles with other instances and never rewinds daily-rate", async () => {
+  const now = Date.parse("2026-12-27T10:00:00.000Z");
+  const nowMock = mock.method(Date, "now", () => now);
+  const kv = fakeKv();
+  const userId = "finding-c-user";
+  const rateKey = dailyRateKey(userId, now);
+
+  try {
+    const modA = await import("../src/worker.js?finding-c-a");
+    const modB = await import("../src/worker.js?finding-c-b");
+
+    assert.equal(await modA.takeDailySlot(kv, userId, now), true);
+    assert.equal(kv._data.get(rateKey), "1");
+
+    for (let i = 0; i < 9; i += 1) {
+      assert.equal(await modB.takeDailySlot(kv, userId, now), true);
+    }
+    assert.equal(kv._data.get(rateKey), "10");
+
+    assert.equal(await modA.hasDailySlot(kv, userId, now), false);
+    assert.equal(await modA.takeDailySlot(kv, userId, now), false);
+    assert.equal(kv._data.get(rateKey), "10");
+
+    const user = { id: userId, username: "findc", host: null, isBot: false };
+    const limited = await modA.default.fetch(
+      new Request("https://relay.example.com/", {
+        method: "POST",
+        headers: { "X-Misskey-Hook-Secret": "hook-secret", "Content-Type": "application/json" },
+        body: notePayload({ user, id: "fc-11" }),
+      }),
+      {
+        ...baseEnv,
+        ALLOW_MUTUAL_FOLLOWS: "true",
+        MISSKEY_TOKEN: "ms-token",
+        RATE_LIMIT: kv,
+      },
+      { waitUntil() {} },
+    );
+    assert.deepEqual(await limited.json(), { ok: true, ignored: true, reason: "rate-limited" });
+    assert.equal(kv._data.get(rateKey), "10");
+
+    const extKv = fakeKv();
+    const extUser = "finding-c-external";
+    const extKey = dailyRateKey(extUser, now);
+    assert.equal(await modA.takeDailySlot(extKv, extUser, now), true);
+    await extKv.put(extKey, "10");
+    assert.equal(await modA.hasDailySlot(extKv, extUser, now), false);
+    assert.equal(await modA.takeDailySlot(extKv, extUser, now), false);
+    assert.equal(extKv._data.get(extKey), "10");
+  } finally {
+    nowMock.mock.restore();
+  }
+});
+
+test("64+ failed upstream 502 forwards do not lock out user at 0/10 quota", async () => {
+  let currentNow = Date.parse("2026-12-27T10:00:00.000Z");
+  const nowMock = mock.method(Date, "now", () => currentNow);
+  const kv = throttledKv(() => currentNow);
+  const user = { id: "fail-64-user", username: "fail64", host: null, isBot: false };
+  const env = {
+    ...baseEnv,
+    ALLOW_MUTUAL_FOLLOWS: "true",
+    MISSKEY_TOKEN: "ms-token",
+    RATE_LIMIT: kv,
+  };
+
+  try {
+    grokStatus = 200;
+    for (let i = 1; i <= 3; i += 1) {
+      currentNow += 1100;
+      const res = await post(notePayload({ user, id: `ok-before-502-${i}` }), env);
+      assert.deepEqual(await res.json(), { ok: true, forwarded: true, upstreamStatus: 200 });
+    }
+    assert.equal(kv._data.get(dailyRateKey(user.id, currentNow)), "3");
+
+    grokStatus = 502;
+    for (let i = 1; i <= 70; i += 1) {
+      currentNow += 50;
+      const res = await post(notePayload({ user, id: `f502-${i}` }), env);
+      assert.equal(res.status, 502);
+    }
+    assert.equal(await hasDailySlot(kv, user.id, currentNow), true);
+
+    grokStatus = 200;
+    const freshMod = await import("../src/worker.js?after-70-502s");
+    assert.equal(await freshMod.hasDailySlot(kv, user.id, currentNow), true);
+
+    for (let i = 4; i <= 10; i += 1) {
+      currentNow += 1100;
+      const res = await freshMod.default.fetch(
+        new Request("https://relay.example.com/", {
+          method: "POST",
+          headers: { "X-Misskey-Hook-Secret": "hook-secret", "Content-Type": "application/json" },
+          body: notePayload({ user, id: `ok-after-502-${i}` }),
+        }),
+        env,
+        { waitUntil() {} },
+      );
+      assert.deepEqual(await res.json(), { ok: true, forwarded: true, upstreamStatus: 200 });
+    }
+    assert.equal(kv._data.get(dailyRateKey(user.id, currentNow)), "10");
+    assert.equal(await freshMod.hasDailySlot(kv, user.id, currentNow), false);
+
+    currentNow += 1100;
+    const eleventh = await freshMod.default.fetch(
+      new Request("https://relay.example.com/", {
+        method: "POST",
+        headers: { "X-Misskey-Hook-Secret": "hook-secret", "Content-Type": "application/json" },
+        body: notePayload({ user, id: "ok-after-502-11" }),
+      }),
+      env,
+      { waitUntil() {} },
+    );
+    assert.deepEqual(await eleventh.json(), { ok: true, ignored: true, reason: "rate-limited" });
+
+    const zeroUser = { id: "fail-64-zero-user", username: "fail64z", host: null, isBot: false };
+    const zeroKv = throttledKv(() => currentNow);
+    const zeroEnv = { ...env, RATE_LIMIT: zeroKv };
+    grokStatus = 502;
+    for (let i = 1; i <= 70; i += 1) {
+      currentNow += 50;
+      const res = await post(notePayload({ user: zeroUser, id: `z502-${i}` }), zeroEnv);
+      assert.equal(res.status, 502);
+    }
+    assert.equal(await hasDailySlot(zeroKv, zeroUser.id, currentNow), true);
+    grokStatus = 200;
+    currentNow += 1100;
+    const afterZero = await post(notePayload({ user: zeroUser, id: "z-ok-1" }), zeroEnv);
+    assert.deepEqual(await afterZero.json(), { ok: true, forwarded: true, upstreamStatus: 200 });
+    assert.equal(zeroKv._data.get(dailyRateKey(zeroUser.id, currentNow)), "1");
+  } finally {
+    nowMock.mock.restore();
+  }
+});
+
+test("5 concurrent worker instances colliding on quota-claim at 0/10 with negative-cached reads all succeed", async () => {
+  for (const negativeCached of [false, true]) {
+    let currentNow = Date.parse("2026-12-27T10:00:00.000Z");
+    const nowMock = mock.method(Date, "now", () => currentNow);
+    const strictKv = throttledKv(() => currentNow);
+    const user = {
+      id: `burst-5-${negativeCached}`,
+      username: "burst5",
+      host: null,
+      isBot: false,
+    };
+    const rateKey = dailyRateKey(user.id, currentNow);
+    const workerCount = 5;
+
+    let readyCount = 0;
+    let releaseBarrier;
+    const barrier = new Promise((r) => {
+      releaseBarrier = r;
+    });
+
+    const makeContendedKv = () => ({
+      async get(key, type) {
+        if (key === `quota-base:${rateKey}`) {
+          if (readyCount < workerCount) {
+            readyCount += 1;
+            if (readyCount === workerCount) releaseBarrier();
+            await barrier;
+          }
+          if (negativeCached) return null;
+        }
+        if (negativeCached && key.startsWith(`quota-claim:${rateKey}:`)) {
+          return null;
+        }
+        return strictKv.get(key, type);
+      },
+      async put(key, value, opts) {
+        currentNow += 10;
+        return strictKv.put(key, value, opts);
+      },
+      delete: (key) => strictKv.delete(key),
+    });
+
+    try {
+      calls = [];
+      const workers = await Promise.all(
+        Array.from({ length: workerCount }, (_, i) =>
+          import(`../src/worker.js?burst-5-${negativeCached}-${i}`).then((m) => m.default),
+        ),
+      );
+      const results = await Promise.all(
+        workers.map((w, i) =>
+          w.fetch(
+            new Request("https://relay.example.com/", {
+              method: "POST",
+              headers: { "X-Misskey-Hook-Secret": "hook-secret", "Content-Type": "application/json" },
+              body: notePayload({ user, id: `burst-5-${negativeCached}-n${i}` }),
+            }),
+            {
+              ...baseEnv,
+              ALLOW_MUTUAL_FOLLOWS: "true",
+              MISSKEY_TOKEN: "ms-token",
+              RATE_LIMIT: makeContendedKv(),
+            },
+            { waitUntil() {} },
+          ),
+        ),
+      );
+      const bodies = await Promise.all(results.map((r) => r.json()));
+      assert.equal(bodies.filter((b) => b.forwarded === true).length, workerCount);
+      assert.equal(calls.filter((c) => c.url === baseEnv.GROKBOT_WEBHOOK_URL).length, workerCount);
+
+      currentNow += 1100;
+      const env = {
+        ...baseEnv,
+        ALLOW_MUTUAL_FOLLOWS: "true",
+        MISSKEY_TOKEN: "ms-token",
+        RATE_LIMIT: strictKv,
+      };
+      for (let i = workerCount; i < 10; i += 1) {
+        currentNow += 1100;
+        const res = await post(notePayload({ user, id: `burst-5-${negativeCached}-n${i}` }), env);
+        assert.deepEqual(await res.json(), { ok: true, forwarded: true, upstreamStatus: 200 });
+      }
+      currentNow += 1100;
+      const eleventh = await post(notePayload({ user, id: `burst-5-${negativeCached}-n10` }), env);
+      assert.deepEqual(await eleventh.json(), { ok: true, ignored: true, reason: "rate-limited" });
+    } finally {
+      nowMock.mock.restore();
+    }
+  }
+});
+
+test("negative-cached 429 quota-claim collision at 9/10 still blocks the 11th request", async () => {
+  let currentNow = Date.parse("2026-12-27T10:00:00.000Z");
+  const nowMock = mock.method(Date, "now", () => currentNow);
+  const strictKv = throttledKv(() => currentNow);
+  const user = { id: "neg-9-user", username: "neg9", host: null, isBot: false };
+  const rateKey = dailyRateKey(user.id, currentNow);
+  strictKv._data.set(rateKey, "9");
+
+  let readyCount = 0;
+  let releaseBarrier;
+  const barrier = new Promise((r) => {
+    releaseBarrier = r;
+  });
+
+  const negKv = {
+    async get(key, type) {
+      if (key === `quota-base:${rateKey}`) {
+        if (readyCount < 2) {
+          readyCount += 1;
+          if (readyCount === 2) releaseBarrier();
+          await barrier;
+        }
+        return null;
+      }
+      if (key.startsWith(`quota-claim:${rateKey}:`)) return null;
+      return strictKv.get(key, type);
+    },
+    async put(key, value, opts) {
+      currentNow += 10;
+      return strictKv.put(key, value, opts);
+    },
+    delete: (key) => strictKv.delete(key),
+  };
+
+  try {
+    const workerA = (await import("../src/worker.js?neg-9-a")).default;
+    const workerB = (await import("../src/worker.js?neg-9-b")).default;
+    const env = {
+      ...baseEnv,
+      ALLOW_MUTUAL_FOLLOWS: "true",
+      MISSKEY_TOKEN: "ms-token",
+      RATE_LIMIT: negKv,
+    };
+    const [rA, rB] = await Promise.all([
+      workerA.fetch(
+        new Request("https://relay.example.com/", {
+          method: "POST",
+          headers: { "X-Misskey-Hook-Secret": "hook-secret", "Content-Type": "application/json" },
+          body: notePayload({ user, id: "neg-9-1" }),
+        }),
+        env,
+        { waitUntil() {} },
+      ),
+      workerB.fetch(
+        new Request("https://relay.example.com/", {
+          method: "POST",
+          headers: { "X-Misskey-Hook-Secret": "hook-secret", "Content-Type": "application/json" },
+          body: notePayload({ user, id: "neg-9-2" }),
+        }),
+        env,
+        { waitUntil() {} },
+      ),
+    ]);
+    const bodies = [await rA.json(), await rB.json()];
+    assert.equal(bodies.filter((b) => b.forwarded === true).length, 1);
+    assert.equal(bodies.filter((b) => b.reason === "rate-limited").length, 1);
+  } finally {
+    nowMock.mock.restore();
+  }
+});
+
+test("claimNote checks higher active slots even when a lower slot has expired", async () => {
+  const kv = fakeKv();
+  await kv.put("note-claim:exp-note:2", "active-attempt-2");
+
+  const env = { ...baseEnv, RATE_LIMIT: kv };
+  const duplicate = await post(notePayload({ id: "exp-note" }), env);
+  assert.deepEqual(await duplicate.json(), { ok: true, ignored: true, reason: "duplicate-note" });
+  assert.equal(calls.length, 0);
+  assert.equal(kv._data.get("note-claim:exp-note:1"), undefined);
+
+  await kv.put("note-cancel:exp-note:active-attempt-2", "1");
+  const retried = await post(notePayload({ id: "exp-note" }), env);
+  assert.deepEqual(await retried.json(), { ok: true, forwarded: true, upstreamStatus: 200 });
+  assert.equal(calls.length, 1);
+});
+
+test("MISSKEY_HOST whitespace falls back to MISSKEY_ORIGIN and URL validation rejects malformed inputs", async () => {
+  const fallbackCfg = config({
+    ...baseEnv,
+    MISSKEY_HOST: "   ",
+    MISSKEY_ORIGIN: "https://misskey.example.com",
+  });
+  assert.equal(fallbackCfg.misskey, "https://misskey.example.com");
+
+  const invalidOrigins = [
+    "https://misskey.example.com/subpath/..",
+    "https://misskey.example.com/.",
+    "https://misskey.example.com//",
+    "https://misskey.example.com?",
+    "https://misskey.example.com#",
+    "https://misskey.example.com\\",
+    "https://misskey\t.example.com",
+    "https://misskey.example.com\n",
+    "https://misskey .example.com",
+    "https://misskey.example.com/\u0000",
+    "https://@misskey.example.com",
+    "https://:@misskey.example.com",
+  ];
+  for (const bad of invalidOrigins) {
+    assert.throws(() => config({ ...baseEnv, MISSKEY_HOST: bad }), /invalid misskey host/, bad);
+    assert.throws(
+      () => config({ ...baseEnv, MISSKEY_HOST: "", MISSKEY_ORIGIN: bad }),
+      /invalid misskey host/,
+      bad,
+    );
+    assert.equal((await post(notePayload({ server: bad }))).status, 403, bad);
+  }
+
+  const invalidWebhookUrls = [
+    "https://grokbot.example.com/subpath/..",
+    "https://grokbot.example.com/a/./b",
+    "https://grokbot.example.com/subpath/%2e%2e",
+    "https://grokbot.example.com//webhook",
+    "https://grokbot.example.com/a//b",
+    "https://grokbot.example.com/webhook?",
+    "https://grokbot.example.com/webhook#",
+    "https://grokbot.example.com/webhook\\",
+    "https://grokbot.example.com/web\thook",
+    "https://grokbot.example.com/webhook\n",
+    "https://grokbot.example.com/web hook",
+    "https://grokbot.example.com/webhook\u0000",
+    "https://@grokbot.example.com/webhook",
+    "https://:@grokbot.example.com/webhook",
+  ];
+  for (const bad of invalidWebhookUrls) {
+    assert.throws(
+      () => config({ ...baseEnv, GROKBOT_WEBHOOK_URL: bad }),
+      /invalid GROKBOT_WEBHOOK_URL/,
+      bad,
+    );
+  }
+});

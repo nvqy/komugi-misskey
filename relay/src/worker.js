@@ -10,7 +10,12 @@ const QUOTA_BASE_PREFIX = "quota-base:";
 const QUOTA_CLAIM_PREFIX = "quota-claim:";
 const QUOTA_DONE_PREFIX = "quota-done:";
 const QUOTA_CANCEL_PREFIX = "quota-cancel:";
-const MAX_QUOTA_CLAIMS = 64;
+const QUOTA_CHECKPOINT_PREFIX = "quota-ckpt:";
+const QUOTA_CHECKPOINT_SIZE = 16;
+const QUOTA_CHECKPOINT_BATCH = 8;
+const QUOTA_SCAN_BATCH = 4;
+const MAX_QUOTA_RESERVE_ATTEMPTS = 32;
+const MAX_ISOLATE_LEDGERS_PER_KEY = 16;
 const SEEN_NOTE_PREFIX = "seen-note:";
 const NOTE_CLAIM_PREFIX = "note-claim:";
 const NOTE_CANCEL_PREFIX = "note-cancel:";
@@ -29,55 +34,69 @@ const JST_DAY = new Intl.DateTimeFormat("sv-SE", {
 const dailyRateLocks = new Map();
 const inFlightNotes = new Set();
 const inFlightQuotaClaims = new Map();
-const localQuotaLedgers = new WeakMap();
+const isolateQuotaLedgers = new Map();
 
 function isRateLimitWriteError(err) {
   return err?.status === 429 || /429|too many|one write|1 write|rate/i.test(String(err));
 }
 
-function trackInFlightQuota(key, attemptId, seq) {
+function trackInFlightQuota(key, attemptId, seq, base, ledgerId) {
   let state = inFlightQuotaClaims.get(key);
   if (!state) {
-    state = { active: new Set(), maxSeq: 0 };
+    state = new Map();
     inFlightQuotaClaims.set(key, state);
   }
-  state.active.add(attemptId);
-  state.maxSeq = Math.max(state.maxSeq, seq);
+  state.set(attemptId, { seq, base, ledgerId });
 }
 
 function untrackInFlightQuota(key, attemptId) {
   const state = inFlightQuotaClaims.get(key);
   if (!state) return;
-  state.active.delete(attemptId);
-  if (state.active.size === 0) {
+  state.delete(attemptId);
+  if (state.size === 0) {
     inFlightQuotaClaims.delete(key);
   }
 }
 
-function getLocalLedger(storage, now = Date.now()) {
-  let map = localQuotaLedgers.get(storage);
-  if (!map) {
-    map = new Map();
-    localQuotaLedgers.set(storage, map);
+function pruneIsolateLedgers(now) {
+  if (isolateQuotaLedgers.size === 0) return;
+  const cutoff = `${RATE_PREFIX}${JST_DAY.format(now - 86_400_000)}:`;
+  for (const k of isolateQuotaLedgers.keys()) {
+    if (k < cutoff) isolateQuotaLedgers.delete(k);
   }
-  if (map.size > 0) {
-    const cutoff = `${RATE_PREFIX}${JST_DAY.format(now - 86_400_000)}:`;
-    for (const k of map.keys()) {
-      if (k < cutoff) map.delete(k);
-    }
-  }
-  return map;
 }
 
-function ensureLocalEntry(ledger, key, base) {
-  let entry = ledger.get(key);
-  if (!entry) {
-    entry = { base, active: new Set(), committed: new Set(), maxSeq: 0 };
-    ledger.set(key, entry);
-  } else if (entry.base == null && base != null) {
-    entry.base = base;
+function createLedgerRecord(storage, base, ledgerId, initialized) {
+  const storages = new WeakSet();
+  storages.add(storage);
+  const ledgerIds = new Set();
+  if (ledgerId) ledgerIds.add(ledgerId);
+  return {
+    storages,
+    ledgerIds,
+    initialized,
+    base,
+    active: new Map(),
+    committed: new Map(),
+    cancelled: new Map(),
+    maxSeq: 0,
+  };
+}
+
+function registerLedgerRecord(key, record, now) {
+  pruneIsolateLedgers(now);
+  let records = isolateQuotaLedgers.get(key);
+  if (!records) {
+    records = [];
+    isolateQuotaLedgers.set(key, records);
   }
-  return entry;
+  if (!records.includes(record)) {
+    records.push(record);
+    if (records.length > MAX_ISOLATE_LEDGERS_PER_KEY) {
+      records.shift();
+    }
+  }
+  return record;
 }
 
 async function withKeyLock(map, key, fn) {
@@ -99,33 +118,51 @@ async function withKeyLock(map, key, fn) {
   }
 }
 
-function parseHttpOrigin(raw) {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (!/^https?:\/\//i.test(trimmed)) return null;
+function trimEnvValue(v) {
+  if (typeof v !== "string" || v.trim() === "") return "";
+  return v.replace(/^ +| +$/g, "");
+}
+
+function parseRawHttpUrl(raw) {
+  if (typeof raw !== "string" || !raw) return null;
+  if (/[\u0000-\u001f\u007f\s]/.test(raw) || raw.includes("\\")) return null;
+  if (!/^https?:\/\//i.test(raw)) return null;
+  const afterScheme = raw.slice(raw.indexOf("://") + 3);
+  const restIdx = afterScheme.search(/[/?#]/);
+  const authority = restIdx === -1 ? afterScheme : afterScheme.slice(0, restIdx);
+  const rest = restIdx === -1 ? "" : afterScheme.slice(restIdx);
+  if (!authority || authority.includes("@")) return null;
+  let parsed;
   try {
-    const parsed = new URL(trimmed);
-    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) return null;
-    if (parsed.username || parsed.password) return null;
-    if (parsed.pathname !== "/" || parsed.search !== "" || parsed.hash !== "") return null;
-    return parsed.origin;
+    parsed = new URL(raw);
   } catch {
     return null;
   }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+    return null;
+  }
+  if (parsed.username || parsed.password) return null;
+  return { parsed, rest };
+}
+
+function parseHttpOrigin(raw) {
+  const result = parseRawHttpUrl(raw);
+  if (!result) return null;
+  if (result.rest !== "" && result.rest !== "/") return null;
+  return result.parsed.origin;
 }
 
 function normalizeMisskeyOrigin(raw) {
-  const trimmed = raw.trim();
   let candidate;
-  if (/^https?:\/\//i.test(trimmed)) {
-    candidate = trimmed;
+  if (/^https?:\/\//i.test(raw)) {
+    candidate = raw;
   } else {
-    const withoutTrailingSlash = trimmed.endsWith("/") ? trimmed.slice(0, -1) : trimmed;
+    const withoutTrailingSlash = raw.endsWith("/") ? raw.slice(0, -1) : raw;
     if (withoutTrailingSlash.includes("/")) throw new Error("invalid misskey host");
     if (/^[a-z][a-z0-9+.-]*:/i.test(withoutTrailingSlash) && !/^[^:]+:\d+$/.test(withoutTrailingSlash)) {
       throw new Error("invalid misskey host");
     }
-    candidate = `https://${trimmed}`;
+    candidate = `https://${raw}`;
   }
   const origin = parseHttpOrigin(candidate);
   if (!origin) throw new Error("invalid misskey host");
@@ -133,26 +170,24 @@ function normalizeMisskeyOrigin(raw) {
 }
 
 function validateHttpUrl(raw, name) {
-  const trimmed = raw.trim();
-  if (!/^https?:\/\//i.test(trimmed)) throw new Error(`invalid ${name}`);
-  let parsed;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
+  const result = parseRawHttpUrl(raw);
+  if (!result) throw new Error(`invalid ${name}`);
+  const hashIdx = result.rest.indexOf("#");
+  const beforeHash = hashIdx === -1 ? result.rest : result.rest.slice(0, hashIdx);
+  const rawHash = hashIdx === -1 ? "" : result.rest.slice(hashIdx);
+  const queryIdx = beforeHash.indexOf("?");
+  const rawPath = queryIdx === -1 ? beforeHash : beforeHash.slice(0, queryIdx);
+  const rawQuery = queryIdx === -1 ? "" : beforeHash.slice(queryIdx);
+  if (rawQuery === "?" || rawHash === "#") throw new Error(`invalid ${name}`);
+  if (rawPath.includes("//") || rawPath.split("/").some((seg) => /^(?:\.|%2e){1,2}$/i.test(seg))) {
     throw new Error(`invalid ${name}`);
   }
-  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
-    throw new Error(`invalid ${name}`);
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error(`invalid ${name}`);
-  }
-  return trimmed;
+  return raw;
 }
 
 export function config(env) {
-  const rawGrokbUrl = (env.GROKBOT_WEBHOOK_URL || "").trim();
-  const rawMisskey = (env.MISSKEY_HOST || env.MISSKEY_ORIGIN || "").trim();
+  const rawGrokbUrl = trimEnvValue(env.GROKBOT_WEBHOOK_URL);
+  const rawMisskey = trimEnvValue(env.MISSKEY_HOST) || trimEnvValue(env.MISSKEY_ORIGIN);
   for (const [k, v] of [
     ["GROKBOT_WEBHOOK_URL", rawGrokbUrl],
     ["GROKBOT_WEBHOOK_SECRET", env.GROKBOT_WEBHOOK_SECRET],
@@ -357,50 +392,347 @@ function parseKvCount(raw) {
   return Number.isFinite(n) ? n : 0;
 }
 
-async function inspectQuota(storage, key, now = Date.now()) {
-  const local = getLocalLedger(storage, now).get(key) ?? null;
-  const inFlight = inFlightQuotaClaims.get(key) ?? null;
-  const rawBase = await storage.get(`${QUOTA_BASE_PREFIX}${key}`);
-  if (rawBase == null && !local && !inFlight) {
-    const main = parseKvCount(await storage.get(key));
-    return { initialized: false, base: main, active: main, committed: main, nextSeq: 1 };
+function parseQuotaBase(raw) {
+  if (raw == null) return null;
+  const text = String(raw);
+  const sep = text.indexOf(":");
+  if (sep === -1) return { base: parseKvCount(text), ledgerId: null };
+  return {
+    base: parseKvCount(text.slice(0, sep)),
+    ledgerId: text.slice(sep + 1) || null,
+  };
+}
+
+function formatQuotaBase(base, ledgerId) {
+  return `${base}:${ledgerId}`;
+}
+
+function parseQuotaClaim(raw) {
+  if (raw == null) return null;
+  const text = String(raw);
+  if (!text) return null;
+  const firstSep = text.indexOf(":");
+  if (firstSep === -1) return { id: text, base: null, ledgerId: null };
+  const secondSep = text.indexOf(":", firstSep + 1);
+  if (secondSep === -1) {
+    return {
+      id: text.slice(0, firstSep),
+      base: parseKvCount(text.slice(firstSep + 1)),
+      ledgerId: null,
+    };
   }
-  const base =
-    rawBase != null
-      ? parseKvCount(rawBase)
-      : local?.base != null
-        ? local.base
-        : parseKvCount(await storage.get(key));
-  const activeIds = new Set(local ? local.active : []);
-  if (inFlight) {
-    for (const id of inFlight.active) activeIds.add(id);
-  }
-  const committedIds = new Set(local ? local.committed : []);
-  let seq = 1;
-  if (rawBase != null) {
-    while (seq <= MAX_QUOTA_CLAIMS) {
-      const attemptId = await storage.get(`${QUOTA_CLAIM_PREFIX}${key}:${seq}`);
-      if (!attemptId) break;
-      const cancelled = Boolean(await storage.get(`${QUOTA_CANCEL_PREFIX}${key}:${attemptId}`));
-      if (!cancelled) {
-        activeIds.add(attemptId);
-        if (Boolean(await storage.get(`${QUOTA_DONE_PREFIX}${key}:${attemptId}`))) {
-          committedIds.add(attemptId);
-        }
-      } else {
-        activeIds.delete(attemptId);
-        committedIds.delete(attemptId);
-      }
-      seq += 1;
+  return {
+    id: text.slice(0, firstSep),
+    base: parseKvCount(text.slice(firstSep + 1, secondSep)),
+    ledgerId: text.slice(secondSep + 1) || null,
+  };
+}
+
+function formatQuotaClaim(attemptId, base, ledgerId) {
+  return `${attemptId}:${base}:${ledgerId}`;
+}
+
+function parseQuotaCheckpoint(raw) {
+  if (raw == null) return null;
+  const parts = String(raw).split(":");
+  if (parts.length < 2) return null;
+  const committed = parseInt(parts[0], 10);
+  const base = parseInt(parts[1], 10);
+  if (!Number.isFinite(committed) || !Number.isFinite(base)) return null;
+  return { committed, base, ledgerId: parts[2] || null };
+}
+
+function formatQuotaCheckpoint(committed, base, ledgerId) {
+  return `${committed}:${base}:${ledgerId ?? ""}`;
+}
+
+async function verifyRecordInStorage(storage, key, record) {
+  const committedIds = [...record.committed.keys()];
+  for (let i = committedIds.length - 1; i >= 0; i -= 1) {
+    if (Boolean(await storage.get(`${QUOTA_DONE_PREFIX}${key}:${committedIds[i]}`))) {
+      return true;
     }
   }
-  const localMaxSeq = Math.max(local ? local.maxSeq : 0, inFlight ? inFlight.maxSeq : 0);
+  const activeEntries = [...record.active.entries()];
+  const probeActive =
+    activeEntries.length <= 2 ? activeEntries : [activeEntries[0], activeEntries.at(-1)];
+  for (const [id, seq] of probeActive) {
+    const parsed = parseQuotaClaim(await storage.get(`${QUOTA_CLAIM_PREFIX}${key}:${seq}`));
+    if (parsed?.id === id) return true;
+  }
+  const cancelledIds = [...record.cancelled.keys()];
+  const probeCancelled =
+    cancelledIds.length <= 2 ? cancelledIds : [cancelledIds[0], cancelledIds.at(-1)];
+  for (const id of probeCancelled) {
+    if (Boolean(await storage.get(`${QUOTA_CANCEL_PREFIX}${key}:${id}`))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function resolveLedgerRecord(storage, key, observedLedgerIds, now) {
+  pruneIsolateLedgers(now);
+  const records = isolateQuotaLedgers.get(key);
+  if (!records || records.length === 0) return null;
+
+  for (let i = records.length - 1; i >= 0; i -= 1) {
+    if (records[i].storages.has(storage)) {
+      for (const id of observedLedgerIds) records[i].ledgerIds.add(id);
+      return records[i];
+    }
+  }
+
+  if (observedLedgerIds.size > 0) {
+    for (let i = records.length - 1; i >= 0; i -= 1) {
+      for (const id of observedLedgerIds) {
+        if (records[i].ledgerIds.has(id)) {
+          records[i].storages.add(storage);
+          for (const oid of observedLedgerIds) records[i].ledgerIds.add(oid);
+          return records[i];
+        }
+      }
+    }
+  }
+
+  for (let i = records.length - 1; i >= 0; i -= 1) {
+    if (await verifyRecordInStorage(storage, key, records[i])) {
+      records[i].storages.add(storage);
+      for (const id of observedLedgerIds) records[i].ledgerIds.add(id);
+      return records[i];
+    }
+  }
+  return null;
+}
+
+async function readQuotaCheckpoints(storage, key, rawCkpt0) {
+  const first = parseQuotaCheckpoint(rawCkpt0);
+  if (!first) {
+    return { count: 0, committed: 0, base: null, ledgerIds: [] };
+  }
+  let count = 1;
+  let committed = first.committed;
+  const base = first.base;
+  const ledgerIds = first.ledgerId ? [first.ledgerId] : [];
+  let idx = 1;
+  for (;;) {
+    const batch = await Promise.all(
+      Array.from({ length: QUOTA_CHECKPOINT_BATCH }, (_, i) =>
+        storage.get(`${QUOTA_CHECKPOINT_PREFIX}${key}:${idx + i}`),
+      ),
+    );
+    let stopped = false;
+    for (const raw of batch) {
+      const parsed = parseQuotaCheckpoint(raw);
+      if (!parsed) {
+        stopped = true;
+        break;
+      }
+      count += 1;
+      committed += parsed.committed;
+      if (parsed.ledgerId) ledgerIds.push(parsed.ledgerId);
+    }
+    if (stopped) break;
+    idx += QUOTA_CHECKPOINT_BATCH;
+  }
+  return { count, committed, base, ledgerIds };
+}
+
+async function inspectQuota(storage, key, now = Date.now(), { writeCheckpoints = false } = {}) {
+  const [rawBase, rawMain, rawCkpt0] = await Promise.all([
+    storage.get(`${QUOTA_BASE_PREFIX}${key}`),
+    storage.get(key),
+    storage.get(`${QUOTA_CHECKPOINT_PREFIX}${key}:0`),
+  ]);
+  const parsedBase = parseQuotaBase(rawBase);
+  const main = parseKvCount(rawMain);
+  const inFlight = inFlightQuotaClaims.get(key) ?? null;
+  const ckpt = await readQuotaCheckpoints(storage, key, rawCkpt0);
+
+  const observedLedgerIds = new Set(ckpt.ledgerIds);
+  if (parsedBase?.ledgerId) observedLedgerIds.add(parsedBase.ledgerId);
+  if (inFlight) {
+    for (const info of inFlight.values()) {
+      if (info.ledgerId) observedLedgerIds.add(info.ledgerId);
+    }
+  }
+
+  const checkpointEndSeq = ckpt.count * QUOTA_CHECKPOINT_SIZE;
+  const scannedClaims = [];
+  const seenSeqs = new Set();
+  let highestKvSeq = checkpointEndSeq;
+  let claimBase = null;
+  let seq = checkpointEndSeq + 1;
+
+  for (;;) {
+    const batch = await Promise.all(
+      Array.from({ length: QUOTA_SCAN_BATCH }, (_, i) =>
+        storage.get(`${QUOTA_CLAIM_PREFIX}${key}:${seq + i}`),
+      ),
+    );
+    let anyFound = false;
+    for (let i = 0; i < batch.length; i += 1) {
+      const parsed = parseQuotaClaim(batch[i]);
+      if (!parsed) continue;
+      anyFound = true;
+      const s = seq + i;
+      seenSeqs.add(s);
+      highestKvSeq = s;
+      if (claimBase == null && parsed.base != null) claimBase = parsed.base;
+      if (parsed.ledgerId) observedLedgerIds.add(parsed.ledgerId);
+      scannedClaims.push({ seq: s, ...parsed });
+    }
+    if (!anyFound) break;
+    seq += QUOTA_SCAN_BATCH;
+  }
+
+  const claimStatuses =
+    scannedClaims.length > 0
+      ? await Promise.all(
+          scannedClaims.map(async (c) => {
+            const [cancelled, done] = await Promise.all([
+              storage.get(`${QUOTA_CANCEL_PREFIX}${key}:${c.id}`),
+              storage.get(`${QUOTA_DONE_PREFIX}${key}:${c.id}`),
+            ]);
+            return { ...c, cancelled: Boolean(cancelled), done: Boolean(done) };
+          }),
+        )
+      : [];
+
+  const local = await resolveLedgerRecord(storage, key, observedLedgerIds, now);
+
+  const activeIds = new Set();
+  const committedIds = new Set();
+  const cancelledIds = new Set(local ? local.cancelled.keys() : []);
+
+  if (local) {
+    for (const [id, s] of local.active) {
+      if (s > checkpointEndSeq && !cancelledIds.has(id)) {
+        activeIds.add(id);
+        seenSeqs.add(s);
+      }
+    }
+    for (const [id, s] of local.committed) {
+      if (s > checkpointEndSeq && !cancelledIds.has(id)) {
+        activeIds.add(id);
+        committedIds.add(id);
+        seenSeqs.add(s);
+      }
+    }
+  }
+
+  let inFlightBase = null;
+  let inFlightMaxSeq = 0;
+  if (inFlight) {
+    for (const [id, info] of inFlight) {
+      inFlightMaxSeq = Math.max(inFlightMaxSeq, info.seq);
+      if (inFlightBase == null && info.base != null) inFlightBase = info.base;
+      if (info.seq > checkpointEndSeq && !cancelledIds.has(id)) {
+        activeIds.add(id);
+        seenSeqs.add(info.seq);
+      }
+    }
+  }
+
+  const kvStatusBySeq = new Map();
+  for (const c of claimStatuses) {
+    kvStatusBySeq.set(c.seq, c);
+    if (c.cancelled || cancelledIds.has(c.id)) {
+      cancelledIds.add(c.id);
+      activeIds.delete(c.id);
+      committedIds.delete(c.id);
+    } else {
+      activeIds.add(c.id);
+      if (c.done || local?.committed.has(c.id)) {
+        committedIds.add(c.id);
+      }
+    }
+  }
+
+  let initialized = true;
+  let base;
+  if (parsedBase != null) {
+    base = parsedBase.base;
+  } else if (ckpt.base != null) {
+    base = ckpt.base;
+  } else if (claimBase != null) {
+    base = claimBase;
+  } else if (local != null) {
+    initialized = local.initialized;
+    base = local.base;
+  } else if (inFlightBase != null) {
+    base = inFlightBase;
+  } else if (scannedClaims.length > 0) {
+    base = Math.max(0, main - committedIds.size);
+  } else {
+    initialized = false;
+    base = main;
+  }
+
+  const ledgerId =
+    parsedBase?.ledgerId ??
+    observedLedgerIds.values().next().value ??
+    local?.ledgerIds.values().next().value ??
+    null;
+
+  if (local) {
+    local.maxSeq = Math.max(local.maxSeq, highestKvSeq);
+    if (initialized) {
+      local.initialized = true;
+      local.base = base;
+    }
+    if (ledgerId) local.ledgerIds.add(ledgerId);
+  }
+
+  if (writeCheckpoints && initialized && kvStatusBySeq.size >= QUOTA_CHECKPOINT_SIZE) {
+    let nextChunk = ckpt.count;
+    for (;;) {
+      const start = nextChunk * QUOTA_CHECKPOINT_SIZE + 1;
+      const end = start + QUOTA_CHECKPOINT_SIZE - 1;
+      let chunkCommitted = 0;
+      let complete = true;
+      for (let s = start; s <= end; s += 1) {
+        const st = kvStatusBySeq.get(s);
+        if (!st || (!st.cancelled && !st.done)) {
+          complete = false;
+          break;
+        }
+        if (!st.cancelled && st.done) chunkCommitted += 1;
+      }
+      if (!complete) break;
+      try {
+        await storage.put(
+          `${QUOTA_CHECKPOINT_PREFIX}${key}:${nextChunk}`,
+          formatQuotaCheckpoint(chunkCommitted, base, ledgerId),
+          { expirationTtl: 86_400 },
+        );
+      } catch {
+        break;
+      }
+      nextChunk += 1;
+    }
+  }
+
+  const ledgerCommitted = base + ckpt.committed + committedIds.size;
+  const ledgerActive = base + ckpt.committed + activeIds.size;
+  const inFlightCount = activeIds.size - committedIds.size;
+  const committed = Math.max(ledgerCommitted, main);
+  const active = Math.max(ledgerActive, main + inFlightCount);
+  const localMaxSeq = Math.max(local ? local.maxSeq : 0, inFlightMaxSeq);
+
   return {
-    initialized: rawBase != null,
+    initialized,
     base,
-    active: base + activeIds.size,
-    committed: base + committedIds.size,
-    nextSeq: Math.max(seq, localMaxSeq + 1),
+    ledgerId,
+    main,
+    ledgerActive,
+    inFlightCount,
+    active,
+    committed,
+    checkpointEndSeq,
+    nextSeq: Math.max(highestKvSeq, localMaxSeq) + 1,
+    seenSeqs,
+    local,
   };
 }
 
@@ -416,95 +748,139 @@ export async function hasDailySlot(storage, userId, now = Date.now()) {
 }
 
 export async function takeDailySlot(storage, userId, now = Date.now()) {
-  const key = dailyRateKey(userId, now);
-  return withKeyLock(dailyRateLocks, key, async () => {
-    try {
-      const state = await inspectQuota(storage, key, now);
-      if (state.active >= DAILY_LIMIT || (state.initialized && state.nextSeq > MAX_QUOTA_CLAIMS)) {
-        return false;
-      }
-      await storage.put(key, String(state.committed + 1), { expirationTtl: 86_400 });
-      const attemptId = crypto.randomUUID();
-      if (state.initialized) {
-        await storage.put(`${QUOTA_CLAIM_PREFIX}${key}:${state.nextSeq}`, attemptId, {
-          expirationTtl: 86_400,
-        });
-        await storage.put(`${QUOTA_DONE_PREFIX}${key}:${attemptId}`, "1", {
-          expirationTtl: 86_400,
-        });
-      }
-      const entry = ensureLocalEntry(getLocalLedger(storage, now), key, state.base);
-      entry.active.add(attemptId);
-      entry.committed.add(attemptId);
-      if (state.initialized) {
-        entry.maxSeq = Math.max(entry.maxSeq, state.nextSeq);
-      }
-      return true;
-    } catch (e) {
-      console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
-      return false;
-    }
-  });
+  const reservation = await reserveDailySlot(storage, userId, now);
+  if (!reservation) return false;
+  return reservation.settle(true);
 }
 
 async function reserveDailySlot(storage, userId, now = Date.now()) {
   const key = dailyRateKey(userId, now);
   return withKeyLock(dailyRateLocks, key, async () => {
     try {
-      for (let attempt = 0; attempt < 3; attempt += 1) {
-        const state = await inspectQuota(storage, key, now);
-        if (state.active >= DAILY_LIMIT || state.nextSeq > MAX_QUOTA_CLAIMS) return null;
-        if (!state.initialized) {
+      const collidedSeqs = new Set();
+      let minSeq = 1;
+      let baseConfirmed = false;
+      let lockedBase = null;
+      let lockedLedgerId = null;
+
+      for (let attempt = 0; attempt < MAX_QUOTA_RESERVE_ATTEMPTS; attempt += 1) {
+        const state = await inspectQuota(storage, key, now, { writeCheckpoints: true });
+        let unseenActive = 0;
+        for (const s of collidedSeqs) {
+          if (s > state.checkpointEndSeq && !state.seenSeqs.has(s)) {
+            unseenActive += 1;
+          }
+        }
+        const effectiveBase = state.initialized ? state.base : (lockedBase ?? state.base);
+        const baseLedgerActive = state.initialized ? state.ledgerActive : effectiveBase;
+        const effectiveActive = Math.max(
+          baseLedgerActive + unseenActive,
+          state.main + state.inFlightCount,
+        );
+        if (effectiveActive >= DAILY_LIMIT) return null;
+
+        const ledgerId = state.ledgerId ?? lockedLedgerId ?? crypto.randomUUID();
+        if (!state.initialized && !baseConfirmed) {
           const baseKey = `${QUOTA_BASE_PREFIX}${key}`;
           try {
-            await storage.put(baseKey, String(state.base), { expirationTtl: 86_400 });
+            await storage.put(baseKey, formatQuotaBase(effectiveBase, ledgerId), {
+              expirationTtl: 86_400,
+            });
+            baseConfirmed = true;
+            lockedBase = effectiveBase;
+            lockedLedgerId = ledgerId;
           } catch (e) {
-            if ((await storage.get(baseKey)) == null) {
+            let existingBase = null;
+            try {
+              existingBase = parseQuotaBase(await storage.get(baseKey));
+            } catch {
+              existingBase = null;
+            }
+            if (existingBase != null) {
+              baseConfirmed = true;
+              lockedBase = existingBase.base;
+              lockedLedgerId = existingBase.ledgerId ?? ledgerId;
+            } else if (isRateLimitWriteError(e)) {
+              baseConfirmed = true;
+              lockedBase = effectiveBase;
+              lockedLedgerId = ledgerId;
+            } else {
               console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
               return null;
             }
           }
+        } else if (state.initialized) {
+          baseConfirmed = true;
+          lockedBase = state.base;
+          lockedLedgerId = ledgerId;
         }
+
+        const targetSeq = Math.max(state.nextSeq, minSeq);
         const attemptId = crypto.randomUUID();
-        const claimKey = `${QUOTA_CLAIM_PREFIX}${key}:${state.nextSeq}`;
+        const claimKey = `${QUOTA_CLAIM_PREFIX}${key}:${targetSeq}`;
+        const claimBase = lockedBase ?? effectiveBase;
+        const claimLedgerId = lockedLedgerId ?? ledgerId;
+
         try {
-          await storage.put(claimKey, attemptId, { expirationTtl: 86_400 });
+          await storage.put(claimKey, formatQuotaClaim(attemptId, claimBase, claimLedgerId), {
+            expirationTtl: 86_400,
+          });
         } catch (e) {
-          if ((await storage.get(claimKey)) != null) {
+          let existingClaim = null;
+          try {
+            existingClaim = await storage.get(claimKey);
+          } catch {
+            existingClaim = null;
+          }
+          if (existingClaim != null || isRateLimitWriteError(e)) {
+            collidedSeqs.add(targetSeq);
+            minSeq = targetSeq + 1;
             continue;
           }
           console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
           return null;
         }
-        const entry = ensureLocalEntry(getLocalLedger(storage, now), key, state.base);
-        entry.active.add(attemptId);
-        entry.maxSeq = Math.max(entry.maxSeq, state.nextSeq);
-        trackInFlightQuota(key, attemptId, state.nextSeq);
+
+        const entry =
+          state.local ??
+          registerLedgerRecord(
+            key,
+            createLedgerRecord(storage, claimBase, claimLedgerId, true),
+            now,
+          );
+        entry.initialized = true;
+        entry.base = claimBase;
+        entry.storages.add(storage);
+        entry.ledgerIds.add(claimLedgerId);
+        entry.active.set(attemptId, targetSeq);
+        entry.maxSeq = Math.max(entry.maxSeq, targetSeq);
+        trackInFlightQuota(key, attemptId, targetSeq, claimBase, claimLedgerId);
+
         let settled = false;
         return {
           key,
           async settle(commit) {
-            if (settled) return;
+            if (settled) return false;
             settled = true;
-            await withKeyLock(dailyRateLocks, key, async () => {
+            return withKeyLock(dailyRateLocks, key, async () => {
               try {
                 if (commit === true) {
-                  entry.committed.add(attemptId);
                   try {
                     await storage.put(`${QUOTA_DONE_PREFIX}${key}:${attemptId}`, "1", {
                       expirationTtl: 86_400,
                     });
                   } catch (e) {
                     console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
-                    return;
+                    return false;
                   }
+                  entry.committed.set(attemptId, targetSeq);
                   try {
                     const after = await inspectQuota(storage, key, now);
                     await storage.put(key, String(after.committed), { expirationTtl: 86_400 });
                   } catch (e) {
                     console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
                   }
-                  return;
+                  return true;
                 }
                 entry.active.delete(attemptId);
                 entry.committed.delete(attemptId);
@@ -512,9 +888,11 @@ async function reserveDailySlot(storage, userId, now = Date.now()) {
                   await storage.put(`${QUOTA_CANCEL_PREFIX}${key}:${attemptId}`, "1", {
                     expirationTtl: 86_400,
                   });
+                  entry.cancelled.set(attemptId, targetSeq);
                 } catch (e) {
                   console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
                 }
+                return false;
               } finally {
                 untrackInFlightQuota(key, attemptId);
               }
@@ -543,69 +921,89 @@ async function claimNote(storage, noteId) {
     return { ok: true, async settle() {} };
   }
   try {
-    if (Boolean(await storage.get(`${SEEN_NOTE_PREFIX}${noteId}`))) {
-      return { ok: false };
-    }
-    for (let seq = 1; seq <= MAX_NOTE_CLAIMS; seq += 1) {
-      const claimKey = `${NOTE_CLAIM_PREFIX}${noteId}:${seq}`;
-      const existingId = await storage.get(claimKey);
-      if (!existingId) {
-        const attemptId = crypto.randomUUID();
+    let minFreeSeq = 0;
+    for (let attempt = 0; attempt < MAX_NOTE_CLAIMS; attempt += 1) {
+      if (Boolean(await storage.get(`${SEEN_NOTE_PREFIX}${noteId}`))) {
+        return { ok: false };
+      }
+      const existingIds = await Promise.all(
+        Array.from({ length: MAX_NOTE_CLAIMS }, (_, i) =>
+          storage.get(`${NOTE_CLAIM_PREFIX}${noteId}:${i + 1}`),
+        ),
+      );
+      const occupied = [];
+      let freeSeq = null;
+      for (let i = 0; i < MAX_NOTE_CLAIMS; i += 1) {
+        if (existingIds[i]) {
+          occupied.push({ seq: i + 1, id: existingIds[i] });
+        } else if (freeSeq == null && i + 1 > minFreeSeq) {
+          freeSeq = i + 1;
+        }
+      }
+      if (occupied.length > 0) {
+        const cancels = await Promise.all(
+          occupied.map(({ id }) => storage.get(`${NOTE_CANCEL_PREFIX}${noteId}:${id}`)),
+        );
+        if (cancels.some((c) => !c)) {
+          return { ok: false };
+        }
+      }
+      if (freeSeq == null) {
+        return { ok: false };
+      }
+      const claimKey = `${NOTE_CLAIM_PREFIX}${noteId}:${freeSeq}`;
+      const attemptId = crypto.randomUUID();
+      try {
+        await storage.put(claimKey, attemptId, { expirationTtl: SEEN_NOTE_TTL_SECONDS });
+      } catch (e) {
+        let winner = null;
         try {
-          await storage.put(claimKey, attemptId, { expirationTtl: SEEN_NOTE_TTL_SECONDS });
-        } catch (e) {
-          let winner = null;
-          try {
-            winner = await storage.get(claimKey);
-          } catch (readErr) {
-            if (isRateLimitWriteError(e)) {
-              return { ok: false };
-            }
-            console.warn(JSON.stringify({ error: "dedup-storage-write", detail: String(readErr) }));
-            return { ok: true, async settle() {} };
-          }
-          if (winner) {
-            let cancelled = null;
-            try {
-              cancelled = await storage.get(`${NOTE_CANCEL_PREFIX}${noteId}:${winner}`);
-            } catch {
-              return { ok: false };
-            }
-            if (!cancelled) {
-              return { ok: false };
-            }
-            continue;
-          }
+          winner = await storage.get(claimKey);
+        } catch (readErr) {
           if (isRateLimitWriteError(e)) {
             return { ok: false };
           }
-          console.warn(JSON.stringify({ error: "dedup-storage-write", detail: String(e) }));
+          console.warn(JSON.stringify({ error: "dedup-storage-write", detail: String(readErr) }));
           return { ok: true, async settle() {} };
         }
-        let settled = false;
-        return {
-          ok: true,
-          async settle(commit) {
-            if (settled) return;
-            settled = true;
-            if (commit) {
-              await markSeenNote(storage, noteId);
-            } else {
-              try {
-                await storage.put(`${NOTE_CANCEL_PREFIX}${noteId}:${attemptId}`, "1", {
-                  expirationTtl: SEEN_NOTE_TTL_SECONDS,
-                });
-              } catch (e) {
-                console.warn(JSON.stringify({ error: "dedup-storage-write", detail: String(e) }));
-              }
+        if (winner) {
+          let cancelled = null;
+          try {
+            cancelled = await storage.get(`${NOTE_CANCEL_PREFIX}${noteId}:${winner}`);
+          } catch {
+            return { ok: false };
+          }
+          if (!cancelled) {
+            return { ok: false };
+          }
+          minFreeSeq = freeSeq;
+          continue;
+        }
+        if (isRateLimitWriteError(e)) {
+          return { ok: false };
+        }
+        console.warn(JSON.stringify({ error: "dedup-storage-write", detail: String(e) }));
+        return { ok: true, async settle() {} };
+      }
+      let settled = false;
+      return {
+        ok: true,
+        async settle(commit) {
+          if (settled) return;
+          settled = true;
+          if (commit) {
+            await markSeenNote(storage, noteId);
+          } else {
+            try {
+              await storage.put(`${NOTE_CANCEL_PREFIX}${noteId}:${attemptId}`, "1", {
+                expirationTtl: SEEN_NOTE_TTL_SECONDS,
+              });
+            } catch (e) {
+              console.warn(JSON.stringify({ error: "dedup-storage-write", detail: String(e) }));
             }
-          },
-        };
-      }
-      const cancelled = await storage.get(`${NOTE_CANCEL_PREFIX}${noteId}:${existingId}`);
-      if (!cancelled) {
-        return { ok: false };
-      }
+          }
+        },
+      };
     }
     return { ok: false };
   } catch (e) {
@@ -701,8 +1099,8 @@ async function maybeAck(cfg, noteId, ctx) {
   ctx.waitUntil(work);
 }
 
-export async function authorizeActor(user, cfg, now = Date.now()) {
-  if (isOwner(user, cfg)) return { allowed: true, reservation: null };
+async function checkActorPermission(user, cfg) {
+  if (isOwner(user, cfg)) return { allowed: true, isOwner: true };
 
   if (!cfg.allowMutual) {
     return { allowed: false, reason: "not-owner" };
@@ -730,7 +1128,14 @@ export async function authorizeActor(user, cfg, now = Date.now()) {
     return { allowed: false, reason: "not-mutual" };
   }
 
-  if (!cfg.rateLimit) {
+  return { allowed: true, isOwner: false };
+}
+
+export async function authorizeActor(user, cfg, now = Date.now()) {
+  const perm = await checkActorPermission(user, cfg);
+  if (!perm.allowed) return perm;
+
+  if (perm.isOwner || !cfg.rateLimit) {
     return { allowed: true, reservation: null };
   }
 
@@ -762,7 +1167,16 @@ export async function processNoteEvent(cfg, payload, ctx) {
   inFlightNotes.add(note.id);
 
   let noteClaim = null;
+  let reservation = null;
   try {
+    const perm = await checkActorPermission(user, cfg);
+    if (!perm.allowed) {
+      if (perm.status === 503) {
+        return new Response("relation check unavailable", { status: 503 });
+      }
+      return ignored(perm.reason);
+    }
+
     if (cfg.rateLimit) {
       noteClaim = await claimNote(cfg.rateLimit, note.id);
       if (!noteClaim.ok) {
@@ -770,37 +1184,33 @@ export async function processNoteEvent(cfg, payload, ctx) {
       }
     }
 
-    const auth = await authorizeActor(user, cfg);
-    if (!auth.allowed) {
-      if (auth.status === 503) {
-        return new Response("relation check unavailable", { status: 503 });
+    if (!perm.isOwner && cfg.rateLimit) {
+      reservation = await reserveDailySlot(cfg.rateLimit, user.id);
+      if (!reservation) {
+        return ignored("rate-limited");
       }
-      return ignored(auth.reason);
     }
 
-    try {
-      const normalized = normalizeNoteEvent(payload, cfg.misskey, { isOwner: isOwner(user, cfg) });
-      const res = await forwardToGrokBot(cfg, normalized);
-      console.log(
-        JSON.stringify({
-          eventType: payload.type,
-          noteId: note.id,
-          userId: user.id,
-          grokbStatus: res.status,
-        }),
-      );
+    const normalized = normalizeNoteEvent(payload, cfg.misskey, { isOwner: perm.isOwner });
+    const res = await forwardToGrokBot(cfg, normalized);
+    console.log(
+      JSON.stringify({
+        eventType: payload.type,
+        noteId: note.id,
+        userId: user.id,
+        grokbStatus: res.status,
+      }),
+    );
 
-      if (auth.reservation) await auth.reservation.settle(res.ok);
+    if (reservation) await reservation.settle(res.ok);
 
-      if (res.ok) {
-        if (noteClaim) await noteClaim.settle(true);
-        await maybeAck(cfg, note.id, ctx);
-      }
-      return grokRelayResponse(res);
-    } finally {
-      if (auth.reservation) await auth.reservation.settle(false);
+    if (res.ok) {
+      if (noteClaim) await noteClaim.settle(true);
+      await maybeAck(cfg, note.id, ctx);
     }
+    return grokRelayResponse(res);
   } finally {
+    if (reservation) await reservation.settle(false);
     if (noteClaim?.ok) await noteClaim.settle(false);
     inFlightNotes.delete(note.id);
   }
