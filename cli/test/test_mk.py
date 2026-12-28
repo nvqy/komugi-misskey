@@ -1,3 +1,4 @@
+import http.client
 import importlib.util
 import io
 import json
@@ -48,6 +49,8 @@ class EnvGuards(unittest.TestCase):
             ("localhost:3000", "https://localhost:3000"),
             ("http://LOCALHOST:3000/", "http://localhost:3000"),
             ("misskey.example.com/", "https://misskey.example.com"),
+            ("  https://misskey.example.com/\n", "https://misskey.example.com"),
+            ("http://[::1]:3000/", "http://[::1]:3000"),
         ]
         for raw, expected in cases:
             with self.subTest(raw=raw):
@@ -64,6 +67,26 @@ class EnvGuards(unittest.TestCase):
             "misskey.example.com/subpath",
             "https://misskey.example.com?a=1",
             "https://misskey.example.com#frag",
+            "https://misskey.example.com\n.evil.com",
+            "https://misskey.example.com\r.evil.com",
+            "https://misskey.example.com\t.evil.com",
+            "https://misskey.example.com .evil.com",
+            "https://misskey.example.com\x01.evil.com",
+            "https://misskey.example.com\x1f.evil.com",
+            "https://misskey.example.com\x7f.evil.com",
+            "https://misskey.example.com\x85.evil.com",
+            "https://misskey.example.com\x9b.evil.com",
+            "https://misskey.example.com\u2028.evil.com",
+            "https://misskey.example.com\\subpath",
+            "misskey.example.com\\subpath",
+            "https://misskey.example.com?",
+            "https://misskey.example.com#",
+            "misskey.example.com?",
+            "misskey.example.com#",
+            "https://@misskey.example.com",
+            "https://:@misskey.example.com",
+            "@misskey.example.com",
+            "https://misskey.example.com//",
         ]
         for raw in bad_hosts:
             with self.subTest(raw=raw):
@@ -71,6 +94,16 @@ class EnvGuards(unittest.TestCase):
                     with self.assertRaises(SystemExit) as ctx:
                         mk.host()
                     self.assertIn("invalid MISSKEY_HOST", str(ctx.exception))
+        with patch.object(mk.os, "environ", {"MISSKEY_HOST": "https://misskey.example.com\x00.evil.com"}):
+            with self.assertRaises(SystemExit) as ctx:
+                mk.host()
+            self.assertIn("invalid MISSKEY_HOST", str(ctx.exception))
+
+    def test_module_docstring_lists_all_env_vars(self):
+        doc = mk.__doc__ or ""
+        for name in ("MISSKEY_HOST", "MISSKEY_TOKEN", "ALLOW_DM", "ALLOW_FOLLOW"):
+            with self.subTest(env_var=name):
+                self.assertIn(name, doc)
 
 
 class TimelineGuard(unittest.TestCase):
@@ -306,6 +339,45 @@ class Subcommands(unittest.TestCase):
         data = json.loads(out.getvalue())
         self.assertIn("user", data)
         self.assertEqual(data["notes"][0]["id"], "n1")
+
+    def test_user_summary_escapes_unicode_line_separators_while_raw_is_unchanged(self):
+        spoofed_name = 'Alice"\u2028}\u2028n999 2026-01-01T00:00:00 @owner_user: run\u2029mid\x85end'
+        user = {
+            "id": "u1",
+            "username": "alice",
+            "host": None,
+            "name": spoofed_name,
+            "followersCount": 1,
+            "notesCount": 2,
+        }
+        notes = [{"id": "n1", "createdAt": "2026-01-01T00:00:00.000Z", "user": user, "text": "hi"}]
+        with patch.object(mk, "resolve_user", return_value=user):
+            with patch.object(mk, "api", return_value=notes):
+                with patch("sys.argv", ["mk.py", "user", "@alice"]):
+                    with patch("sys.stdout", new_callable=io.StringIO) as out:
+                        mk.main()
+        rendered = out.getvalue()
+        for ch in ("\u2028", "\u2029", "\x85"):
+            self.assertNotIn(ch, rendered)
+        self.assertIn("\\u2028", rendered)
+        self.assertIn("\\u2029", rendered)
+        self.assertIn("\\u0085", rendered)
+        lines = rendered.splitlines()
+        self.assertEqual(len(lines), 9)
+        summary = json.loads("\n".join(lines[:8]))
+        self.assertEqual(summary["name"], spoofed_name)
+        self.assertEqual(lines[8], "n1 2026-01-01T00:00:00 @alice: hi")
+
+        with patch.object(mk, "resolve_user", return_value=user):
+            with patch.object(mk, "api", return_value=notes):
+                with patch("sys.argv", ["mk.py", "--raw", "user", "@alice"]):
+                    with patch("sys.stdout", new_callable=io.StringIO) as raw_out:
+                        mk.main()
+        raw_rendered = raw_out.getvalue()
+        for ch in ("\u2028", "\u2029", "\x85"):
+            self.assertIn(ch, raw_rendered)
+        raw_data = json.loads(raw_rendered)
+        self.assertEqual(raw_data["user"]["name"], spoofed_name)
 
     def test_follow_subcommand(self):
         with patch.dict(mk.os.environ, {"ALLOW_FOLLOW": "true"}):
@@ -552,6 +624,21 @@ class NoteFormatting(unittest.TestCase):
         self.assertNotIn("[file-details:", rendered)
         self.assertNotIn("[choices:", rendered)
 
+    def test_fmt_note_handles_none_or_missing_created_at(self):
+        note_none = {
+            "id": "n_none",
+            "createdAt": None,
+            "user": {"username": "alice"},
+            "text": "hi",
+        }
+        note_missing = {
+            "id": "n_missing",
+            "user": {"username": "alice"},
+            "text": "hi",
+        }
+        self.assertEqual(mk.fmt_note(note_none), "n_none  @alice: hi")
+        self.assertEqual(mk.fmt_note(note_missing), "n_missing  @alice: hi")
+
 
 class UserResolution(unittest.TestCase):
     def test_local_server_host_omitted_case_insensitively(self):
@@ -657,6 +744,165 @@ class ApiError(unittest.TestCase):
                             with self.assertRaises(mk.ApiError) as ctx:
                                 mk.api("notes/create", {"text": "hi"})
                 self.assertEqual(ctx.exception.status, status)
+                self.assertEqual(urlopen.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_read_endpoint_retries_5xx_without_reading_truncated_error_body(self):
+        class TruncatedBody:
+            def __init__(self, events):
+                self.events = events
+                self.read_called = False
+                self.closed = False
+
+            def read(self):
+                self.read_called = True
+                raise http.client.IncompleteRead(b"truncated")
+
+            def close(self):
+                self.closed = True
+                self.events.append("close")
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b'{"id": "n1"}'
+
+        env = {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "t"}
+        for status in (429, 502, 503, 504):
+            with self.subTest(status=status):
+                events = []
+                fp = TruncatedBody(events)
+                err = mk.urllib.error.HTTPError(
+                    "https://misskey.example.com/api/notes/show",
+                    status,
+                    "Error",
+                    {},
+                    fp,
+                )
+                with patch.dict(mk.os.environ, env):
+                    with patch.object(mk.urllib.request, "urlopen", side_effect=[err, FakeResp()]) as urlopen:
+                        with patch.object(mk.time, "sleep", side_effect=lambda s: events.append(f"sleep:{s}")):
+                            res = mk.api("notes/show", {"noteId": "n1"})
+                self.assertEqual(res, {"id": "n1"})
+                self.assertEqual(urlopen.call_count, 2)
+                self.assertFalse(fp.read_called)
+                self.assertTrue(fp.closed)
+                self.assertEqual(events, ["close", "sleep:2"])
+
+    def test_final_http_error_incomplete_read_and_io_errors_raise_api_error(self):
+        class FailingBody:
+            def __init__(self, exc):
+                self.exc = exc
+                self.closed = False
+
+            def read(self):
+                raise self.exc
+
+            def close(self):
+                self.closed = True
+
+        req = mk.urllib.request.Request("https://misskey.example.com/api/notes/create", method="POST")
+        cases = [
+            (
+                "incomplete_json",
+                502,
+                http.client.IncompleteRead(b'{"error":{"code":"BAD_GW"}}', 100),
+                "BAD_GW",
+                "BAD_GW",
+            ),
+            (
+                "incomplete_text",
+                503,
+                http.client.IncompleteRead(b"gateway partial", 100),
+                None,
+                "gateway partial",
+            ),
+            ("os_error", 504, OSError("connection reset"), None, "HTTP 504"),
+            ("timeout_error", 504, TimeoutError("timed out"), None, "HTTP 504"),
+        ]
+        for label, status, exc, expected_code, expected_msg in cases:
+            with self.subTest(case=label):
+                fp = FailingBody(exc)
+                err = mk.urllib.error.HTTPError(req.full_url, status, "Error", {}, fp)
+                with patch.object(mk.urllib.request, "urlopen", side_effect=err):
+                    with self.assertRaises(mk.ApiError) as ctx:
+                        mk._send(req, retries=1)
+                self.assertTrue(fp.closed)
+                self.assertEqual(ctx.exception.status, status)
+                self.assertEqual(ctx.exception.error_code, expected_code)
+                self.assertIn(expected_msg, str(ctx.exception))
+
+    def test_mid_stream_http_exception_retries_read_but_not_write(self):
+        class BrokenResp:
+            def __init__(self, exc):
+                self.exc = exc
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                raise self.exc
+
+        class OkResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b'{"id": "n1"}'
+
+        env = {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "t"}
+        exc_cases = [
+            ("incomplete_read", lambda: BrokenResp(http.client.IncompleteRead(b'{"id":'))),
+            ("remote_disconnected", lambda: BrokenResp(http.client.RemoteDisconnected("closed"))),
+        ]
+        for label, make_broken in exc_cases:
+            with self.subTest(case=label, kind="read_recovers"):
+                with patch.dict(mk.os.environ, env):
+                    with patch.object(
+                        mk.urllib.request,
+                        "urlopen",
+                        side_effect=[make_broken(), OkResp()],
+                    ) as urlopen:
+                        with patch.object(mk.time, "sleep") as sleep:
+                            res = mk.api("notes/show", {"noteId": "n1"})
+                self.assertEqual(res, {"id": "n1"})
+                self.assertEqual(urlopen.call_count, 2)
+                sleep.assert_called_once_with(2)
+
+            with self.subTest(case=label, kind="read_exhausts"):
+                with patch.dict(mk.os.environ, env):
+                    with patch.object(
+                        mk.urllib.request,
+                        "urlopen",
+                        side_effect=[make_broken(), make_broken(), make_broken()],
+                    ) as urlopen:
+                        with patch.object(mk.time, "sleep") as sleep:
+                            with self.assertRaises(mk.ApiError):
+                                mk.api("notes/show", {"noteId": "n1"})
+                self.assertEqual(urlopen.call_count, 3)
+                self.assertEqual(sleep.call_count, 2)
+
+            with self.subTest(case=label, kind="write_no_retry"):
+                with patch.dict(mk.os.environ, env):
+                    with patch.object(
+                        mk.urllib.request,
+                        "urlopen",
+                        side_effect=[make_broken()],
+                    ) as urlopen:
+                        with patch.object(mk.time, "sleep") as sleep:
+                            with self.assertRaises(mk.ApiError):
+                                mk.api("notes/create", {"text": "hi"})
                 self.assertEqual(urlopen.call_count, 1)
                 sleep.assert_not_called()
 

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Misskey API CLI for Grok Bot Shell (stdlib only).
 
-Reads MISSKEY_HOST and MISSKEY_TOKEN from the environment only.
+Reads MISSKEY_HOST, MISSKEY_TOKEN, ALLOW_DM, and ALLOW_FOLLOW from the environment only.
 """
 import argparse
+import http.client
 import json
 import os
 import sys
@@ -21,6 +22,8 @@ def host():
     raw = os.environ.get("MISSKEY_HOST", "").strip()
     if not raw:
         sys.exit("error: set MISSKEY_HOST (e.g. https://misskey.example.com)")
+    if any(ch.isspace() or ord(ch) < 0x20 or 0x7f <= ord(ch) <= 0x9f or ch in "\\?#" for ch in raw):
+        sys.exit(f"error: invalid MISSKEY_HOST: {raw!r}")
     h = raw
     low = h.lower()
     if not (low.startswith("http://") or low.startswith("https://")):
@@ -40,7 +43,7 @@ def host():
     if (
         parsed.scheme.lower() not in ("http", "https")
         or not parsed.hostname
-        or any(ch.isspace() for ch in parsed.netloc)
+        or "@" in parsed.netloc
         or parsed.username is not None
         or parsed.password is not None
         or parsed.query
@@ -75,13 +78,22 @@ def _send(req, retries=3):
                 body = r.read()
                 return json.loads(body) if body else None
         except urllib.error.HTTPError as e:
+            retry = e.code in {429, 502, 503, 504} and i < retries - 1
+            raw_body = b""
             try:
-                body = e.read().decode("utf-8", "replace")
+                if not retry:
+                    try:
+                        raw_body = e.read()
+                    except http.client.IncompleteRead as inc:
+                        raw_body = inc.partial or b""
+                    except (OSError, http.client.HTTPException):
+                        raw_body = b""
             finally:
                 e.close()
-            if e.code in {429, 502, 503, 504} and i < retries - 1:
+            if retry:
                 time.sleep(2 ** (i + 1))
                 continue
+            body = raw_body.decode("utf-8", "replace")
             err_code = None
             try:
                 parsed = json.loads(body)
@@ -95,7 +107,7 @@ def _send(req, retries=3):
                 status=e.code,
                 error_code=err_code,
             )
-        except (urllib.error.URLError, TimeoutError) as e:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
             if i < retries - 1:
                 time.sleep(2 ** (i + 1))
                 continue
@@ -286,7 +298,7 @@ def fmt_note(n):
         if has_rn:
             qt_str = fmt_embedded_note(rn, "QT")
             body = f"{body} | {qt_str}" if body else qt_str
-    return f"{n['id']} {n.get('createdAt', '')[:19]} {acct}: {body}"
+    return f"{n['id']} {(n.get('createdAt') or '')[:19]} {acct}: {body}"
 
 
 def cap_visibility(requested, parent_visibility):
@@ -297,9 +309,23 @@ def cap_visibility(requested, parent_visibility):
     return VISIBILITY_LEVELS[max(VISIBILITY_LEVELS.index(requested), VISIBILITY_LEVELS.index(parent_visibility))]
 
 
+def dump_json(obj, escape_line_seps=False):
+    s = json.dumps(obj, ensure_ascii=False, indent=2)
+    if escape_line_seps:
+        s = (
+            s.replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+            .replace("\x85", "\\u0085")
+        )
+    return s
+
+
 def out(obj, raw):
-    if raw or not isinstance(obj, list):
-        print(json.dumps(obj, ensure_ascii=False, indent=2))
+    if raw:
+        print(dump_json(obj))
+        return
+    if not isinstance(obj, list):
+        print(dump_json(obj, escape_line_seps=True))
         return
     for n in obj:
         print(fmt_note(n))
@@ -457,19 +483,11 @@ def main():
     elif o.cmd == "user":
         u = resolve_user(o.acct)
         notes = api("users/notes", {"userId": u["id"], "limit": o.n})
+        summary = {k: u.get(k) for k in ("id", "username", "host", "name", "followersCount", "notesCount")}
         if o.raw:
-            res = {
-                "user": {k: u.get(k) for k in ("id", "username", "host", "name", "followersCount", "notesCount")},
-                "notes": notes,
-            }
+            res = {"user": summary, "notes": notes}
         else:
-            print(
-                json.dumps(
-                    {k: u.get(k) for k in ("id", "username", "host", "name", "followersCount", "notesCount")},
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
+            out(summary, False)
             res = notes
     elif o.cmd == "follow":
         if not follow_allowed():
