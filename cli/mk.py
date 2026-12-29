@@ -5,8 +5,10 @@ Reads MISSKEY_HOST, MISSKEY_TOKEN, ALLOW_DM, and ALLOW_FOLLOW from the environme
 """
 import argparse
 import http.client
+import ipaddress
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -18,30 +20,40 @@ VISIBILITY_LEVELS = ("public", "home", "followers", "specified")
 LINE_BREAKS = ("\r", "\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
 
 
+def _is_loopback_host(hostname):
+    if hostname == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
 def host():
     raw = os.environ.get("MISSKEY_HOST", "").strip()
     if not raw:
         sys.exit("error: set MISSKEY_HOST (e.g. https://misskey.example.com)")
     if any(ch.isspace() or ord(ch) < 0x20 or 0x7f <= ord(ch) <= 0x9f or ch in "\\?#" for ch in raw):
-        sys.exit(f"error: invalid MISSKEY_HOST: {raw!r}")
+        sys.exit("error: invalid MISSKEY_HOST")
     h = raw
     low = h.lower()
     if not (low.startswith("http://") or low.startswith("https://")):
         if "://" in h:
-            sys.exit(f"error: invalid MISSKEY_HOST: {raw!r}")
+            sys.exit("error: invalid MISSKEY_HOST")
         if ":" in h and not h.startswith("["):
             _, _, rest = h.partition(":")
             port_part = rest[:-1] if rest.endswith("/") else rest
-            if not port_part.isdigit():
-                sys.exit(f"error: invalid MISSKEY_HOST: {raw!r}")
+            if not port_part.isascii() or not port_part.isdigit():
+                sys.exit("error: invalid MISSKEY_HOST")
         h = "https://" + h
     try:
         parsed = urllib.parse.urlsplit(h)
         port = parsed.port
     except ValueError:
-        sys.exit(f"error: invalid MISSKEY_HOST: {raw!r}")
+        sys.exit("error: invalid MISSKEY_HOST")
+    scheme = parsed.scheme.lower()
     if (
-        parsed.scheme.lower() not in ("http", "https")
+        scheme not in ("http", "https")
         or not parsed.hostname
         or "@" in parsed.netloc
         or parsed.username is not None
@@ -50,33 +62,89 @@ def host():
         or parsed.fragment
         or parsed.path not in ("", "/")
     ):
-        sys.exit(f"error: invalid MISSKEY_HOST: {raw!r}")
+        sys.exit("error: invalid MISSKEY_HOST")
+    netloc_raw = parsed.netloc
+    if netloc_raw.startswith("["):
+        if "]" not in netloc_raw:
+            sys.exit("error: invalid MISSKEY_HOST")
+        _, _, after_bracket = netloc_raw.partition("]")
+        if after_bracket:
+            if not after_bracket.startswith(":") or not after_bracket[1:].isascii() or not after_bracket[1:].isdigit():
+                sys.exit("error: invalid MISSKEY_HOST")
+    elif ":" in netloc_raw:
+        _, _, port_raw = netloc_raw.partition(":")
+        if not port_raw or not port_raw.isascii() or not port_raw.isdigit():
+            sys.exit("error: invalid MISSKEY_HOST")
+    if port is not None and port == 0:
+        sys.exit("error: invalid MISSKEY_HOST")
     hostname = parsed.hostname.lower()
+    if any(ch in "%/<>[]^|`\"',;" for ch in hostname):
+        sys.exit("error: invalid MISSKEY_HOST")
+    if netloc_raw.startswith("["):
+        try:
+            if ipaddress.ip_address(hostname).version != 6:
+                sys.exit("error: invalid MISSKEY_HOST")
+        except ValueError:
+            sys.exit("error: invalid MISSKEY_HOST")
+    elif ":" in hostname:
+        sys.exit("error: invalid MISSKEY_HOST")
+    if scheme == "http" and not _is_loopback_host(hostname):
+        sys.exit("error: invalid MISSKEY_HOST")
+    if (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+        port = None
     host_part = f"[{hostname}]" if ":" in hostname else hostname
     netloc = f"{host_part}:{port}" if port is not None else host_part
-    return f"{parsed.scheme.lower()}://{netloc}"
+    return f"{scheme}://{netloc}"
 
 
 def token():
-    t = os.environ.get("MISSKEY_TOKEN")
-    if not t:
+    raw = os.environ.get("MISSKEY_TOKEN")
+    if not raw or not raw.strip(" \t\r\n"):
         sys.exit("error: set MISSKEY_TOKEN in Vault/env (never write tokens to files or logs)")
+    t = raw.strip(" \t\r\n")
+    if not all(0x21 <= ord(ch) <= 0x7e for ch in t):
+        sys.exit("error: invalid MISSKEY_TOKEN")
     return t
+
+
+def _redact_secrets(text):
+    tok = (os.environ.get("MISSKEY_TOKEN") or "").strip(" \t\r\n")
+    if not tok:
+        return text
+    escaped = json.dumps(tok)[1:-1]
+    candidates = (escaped, tok) if escaped != tok else (tok,)
+    if len(tok) >= 3:
+        for candidate in candidates:
+            text = text.replace(candidate, "[REDACTED]")
+    for candidate in candidates:
+        text = re.sub(
+            r"(?i)(Bearer\s+)" + re.escape(candidate) + r"(?=$|[^A-Za-z0-9_-])",
+            r"\1[REDACTED]",
+            text,
+        )
+    return text
 
 
 class ApiError(SystemExit):
     def __init__(self, message, status=None, error_code=None):
-        super().__init__(message)
+        super().__init__(_redact_secrets(str(message)))
         self.status = status
         self.error_code = error_code
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
 def _send(req, retries=3):
     for i in range(retries):
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
+            with _NO_REDIRECT_OPENER.open(req, timeout=60) as r:
                 body = r.read()
-                return json.loads(body) if body else None
         except urllib.error.HTTPError as e:
             retry = e.code in {429, 502, 503, 504} and i < retries - 1
             raw_body = b""
@@ -94,14 +162,15 @@ def _send(req, retries=3):
                 time.sleep(2 ** (i + 1))
                 continue
             body = raw_body.decode("utf-8", "replace")
+            redacted_body = _redact_secrets(body)
             err_code = None
             try:
                 parsed = json.loads(body)
-                err = parsed.get("error", body) if isinstance(parsed, dict) else body[:500]
+                err = parsed.get("error", redacted_body) if isinstance(parsed, dict) else redacted_body[:500]
                 if isinstance(err, dict):
                     err_code = err.get("code")
             except ValueError:
-                err = body[:500]
+                err = redacted_body[:500]
             raise ApiError(
                 f"HTTP {e.code} {req.full_url}: {json.dumps(err, ensure_ascii=False)}",
                 status=e.code,
@@ -112,6 +181,12 @@ def _send(req, retries=3):
                 time.sleep(2 ** (i + 1))
                 continue
             raise ApiError(f"network error {req.full_url}: {e}") from e
+        if not body or not body.strip():
+            return None
+        try:
+            return json.loads(body)
+        except (UnicodeDecodeError, ValueError) as e:
+            raise ApiError(f"invalid JSON response from {req.full_url}") from e
     raise ApiError("unreachable")
 
 
@@ -158,6 +233,10 @@ def resolve_user(acct):
     if h:
         parsed = urllib.parse.urlsplit(host())
         local_hosts = {x.lower() for x in (parsed.hostname, parsed.netloc) if x}
+        if parsed.hostname and parsed.port is None:
+            host_part = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+            default_port = 443 if parsed.scheme == "https" else 80
+            local_hosts.add(f"{host_part.lower()}:{default_port}")
         if h.lower() not in local_hosts:
             p["host"] = h
     return api("users/show", p)
@@ -204,7 +283,7 @@ def fmt_note_scope(n):
     tags = []
     vis = n.get("visibility")
     if vis and vis != "public":
-        tags.append(f"[{vis}]")
+        tags.append(f"[{inline_text(vis)}]")
     if n.get("localOnly") is True:
         tags.append("[local]")
     return " ".join(tags)
@@ -365,27 +444,50 @@ def cmd_unreact(note_id):
 
 
 def cmd_thread(note_id, raw):
-    ancestors = api("notes/conversation", {"noteId": note_id, "limit": 30})
-    note = api("notes/show", {"noteId": note_id})
-    replies = api("notes/children", {"noteId": note_id, "limit": 100})
+    nid = (note_id or "").strip()
+    if not nid:
+        sys.exit("error: thread requires note_id")
+    ancestors = api("notes/conversation", {"noteId": nid, "limit": 30})
+    note = api("notes/show", {"noteId": nid})
+    replies = api("notes/children", {"noteId": nid, "limit": 100})
     if raw:
         return {"conversation": ancestors, "note": note, "replies": replies}
+    if (
+        not isinstance(ancestors, list)
+        or not isinstance(replies, list)
+        or not isinstance(note, dict)
+        or not note.get("id")
+    ):
+        raise ApiError("invalid thread response")
+    items = [*reversed(ancestors), note, *reversed(replies)]
+    if not all(isinstance(n, dict) and n.get("id") for n in items):
+        raise ApiError("invalid thread response")
     lines = []
     seen = set()
-    for n in [*reversed(ancestors), note, *reversed(replies)]:
+    for n in items:
         if n["id"] not in seen:
             seen.add(n["id"])
             lines.append(fmt_note(n))
-    return {"noteId": note_id, "lines": lines}
+    return {"noteId": nid, "lines": lines}
 
 
 def specified_visible_users(parent):
-    ids = list(parent.get("visibleUserIds") or [])
-    author = parent.get("user") or {}
-    aid = author.get("id")
-    if aid and aid not in ids:
-        ids.append(aid)
-    return ids
+    raw_ids = [uid for uid in (parent.get("visibleUserIds") or []) if isinstance(uid, str) and uid]
+    author = parent.get("user") if isinstance(parent.get("user"), dict) else {}
+    aid = author.get("id") or parent.get("userId")
+    if isinstance(aid, str) and aid:
+        raw_ids.append(aid)
+    return list(dict.fromkeys(raw_ids))
+
+
+def positive_limit(value):
+    try:
+        n = int(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from e
+    if not 1 <= n <= 100:
+        raise argparse.ArgumentTypeError("limit must be between 1 and 100")
+    return n
 
 
 def main():
@@ -413,14 +515,14 @@ def main():
     th.add_argument("note_id")
 
     nt = s.add_parser("notifs")
-    nt.add_argument("-n", type=int, default=20)
+    nt.add_argument("-n", type=positive_limit, default=20)
 
     tl = s.add_parser("tl", help="home timeline only")
-    tl.add_argument("-n", type=int, default=20)
+    tl.add_argument("-n", type=positive_limit, default=20)
 
     us = s.add_parser("user", help="show user and recent notes")
     us.add_argument("acct")
-    us.add_argument("-n", type=int, default=10)
+    us.add_argument("-n", type=positive_limit, default=10)
 
     for c in ("follow", "unfollow"):
         s.add_parser(c).add_argument("acct")
@@ -434,28 +536,49 @@ def main():
     elif o.cmd == "note":
         if o.visibility == "specified" and not dm_allowed():
             sys.exit("refused: visibility=specified (DM); set ALLOW_DM=true in Vault to allow")
+        reply_to = None
+        if o.reply_to is not None:
+            reply_to = o.reply_to.strip()
+            if not reply_to:
+                sys.exit("error: --reply-to requires a non-empty note id")
         if o.text is None:
-            sys.exit("error: note requires text")
-        prm = {"visibility": o.visibility}
-        prm["text"] = sys.stdin.read() if o.text == "-" else o.text
-        if o.cw:
-            prm["cw"] = o.cw
+            sys.exit("error: note requires non-empty text")
+        text = sys.stdin.read() if o.text == "-" else o.text
+        if not text.strip():
+            sys.exit("error: note requires non-empty text")
+        prm = {"visibility": o.visibility, "text": text}
+        if o.cw is not None:
+            cw_val = o.cw.strip()
+            if not cw_val:
+                sys.exit("error: --cw requires non-empty text")
+            prm["cw"] = cw_val
         if o.local_only:
             prm["localOnly"] = True
-        if o.reply_to:
-            parent = api("notes/show", {"noteId": o.reply_to})
-            parent_vis = parent.get("visibility", "public")
+        if reply_to is not None:
+            parent = api("notes/show", {"noteId": reply_to})
+            parent_vis = parent.get("visibility") if isinstance(parent, dict) else None
+            if parent_vis not in VISIBILITY_LEVELS:
+                sys.exit("error: parent note has unknown or missing visibility")
             if parent_vis == "specified" and not dm_allowed():
                 sys.exit("refused: parent note is a DM; set ALLOW_DM=true to reply")
-            prm["replyId"] = o.reply_to
+            prm["replyId"] = reply_to
             prm["visibility"] = cap_visibility(o.visibility, parent_vis)
+            if parent.get("channelId") and prm["visibility"] != "public":
+                sys.exit("refused: channel replies become public on Misskey")
             if prm["visibility"] == "specified":
                 prm["visibleUserIds"] = specified_visible_users(parent)
             if parent.get("localOnly") is True:
                 prm["localOnly"] = True
             if o.cw is None and parent.get("cw"):
                 prm["cw"] = parent["cw"]
-        res = api("notes/create", prm)["createdNote"]
+        tok = token()
+        if tok in prm["text"] or (isinstance(prm.get("cw"), str) and tok in prm["cw"]):
+            sys.exit("refused: note contains MISSKEY_TOKEN")
+        created = api("notes/create", prm)
+        note_obj = created.get("createdNote") if isinstance(created, dict) else None
+        if not isinstance(note_obj, dict) or not isinstance(note_obj.get("id"), str) or not note_obj["id"]:
+            raise ApiError("invalid response from notes/create: missing createdNote.id")
+        res = note_obj
         if not o.raw:
             res = {"id": res["id"], "url": f"{host()}/notes/{res['id']}", "visibility": res.get("visibility")}
     elif o.cmd == "react":
@@ -469,14 +592,21 @@ def main():
                 print(line)
             return
     elif o.cmd == "notifs":
-        res = api("i/notifications", {"limit": o.n})
+        res = api("i/notifications", {"limit": o.n, "markAsRead": False})
         if not o.raw:
             for x in res:
-                created = (x.get("createdAt") or "")[:19]
+                created = inline_text((x.get("createdAt") or "")[:19])
                 ntype = inline_text(x.get("type") or "")
+                reaction = inline_text(x.get("reaction") or "")
+                if reaction:
+                    ntype = f"{ntype}({reaction})" if ntype else reaction
+                note = x.get("note")
+                note_dict = note if isinstance(note, dict) else None
+                nid = inline_text((note_dict.get("id") if note_dict else None) or x.get("noteId") or "")
                 who = fmt_user_acct(x.get("user"))
-                txt = inline_text(((x.get("note") or {}).get("text") or "")[:80])
-                print(f"{created} {ntype} {who} {txt}")
+                txt = fmt_note_content(note_dict)[:120] if note_dict else ""
+                parts = [part for part in (created, ntype, nid, who, txt) if part]
+                print(" ".join(parts))
             return
     elif o.cmd == "tl":
         res = api("notes/timeline", {"limit": o.n})
