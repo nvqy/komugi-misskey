@@ -19,8 +19,15 @@ const MAX_ISOLATE_LEDGERS_PER_KEY = 16;
 const SEEN_NOTE_PREFIX = "seen-note:";
 const NOTE_CLAIM_PREFIX = "note-claim:";
 const NOTE_CANCEL_PREFIX = "note-cancel:";
-const MAX_NOTE_CLAIMS = 16;
+const MAX_NOTE_CLAIMS = 32;
+const ORPHAN_CLAIM_GRACE_MS = 5_000;
+const MAX_KV_BULK_GET = 100;
 const SEEN_NOTE_TTL_SECONDS = 300;
+const RELATION_TIMEOUT_MS = 1_500;
+const WEBHOOK_DEADLINE_MS = 4_500;
+const RESPONSE_DEADLINE_MS = 4_800;
+const FORWARD_TIMEOUT_MAX_MS = 4_000;
+const VISIBLE_ASCII_SECRET_RE = /^[\x21-\x7e]+$/;
 const UA = "komugi-misskey-relay/1.0";
 const PLACEHOLDER_OWNER_IDS = new Set(["", "owner_user_id"]);
 const PLACEHOLDER_OWNER_NAMES = new Set(["", "owner_user"]);
@@ -33,11 +40,129 @@ const JST_DAY = new Intl.DateTimeFormat("sv-SE", {
 });
 const dailyRateLocks = new Map();
 const inFlightNotes = new Set();
+const abandonedNoteClaims = new Map();
 const inFlightQuotaClaims = new Map();
 const isolateQuotaLedgers = new Map();
 
+function safeDecodeUriComponent(text) {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+}
+
+function normalizeUrlPath(pathname) {
+  return pathname.length > 1 && pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
+}
+
+function sanitizeErrorDetail(err, secrets = []) {
+  let text = String(err);
+  const tokens = new Set();
+  const secretUrls = [];
+  for (const s of secrets) {
+    if (typeof s !== "string") continue;
+    const trimmed = s.trim();
+    if (!trimmed) continue;
+    tokens.add(s);
+    tokens.add(trimmed);
+    const escaped = JSON.stringify(s).slice(1, -1);
+    if (escaped) tokens.add(escaped);
+    const trimmedEscaped = JSON.stringify(trimmed).slice(1, -1);
+    if (trimmedEscaped) tokens.add(trimmedEscaped);
+    try {
+      const encoded = encodeURIComponent(trimmed);
+      if (encoded) tokens.add(encoded);
+    } catch {}
+    try {
+      const uriEncoded = encodeURI(trimmed);
+      if (uriEncoded) tokens.add(uriEncoded);
+    } catch {}
+    if (/^https?:\/\//i.test(trimmed)) {
+      tokens.add(trimmed.replaceAll("/", "\\/"));
+      try {
+        const parsed = new URL(trimmed);
+        secretUrls.push({
+          origin: parsed.origin,
+          normPath: normalizeUrlPath(parsed.pathname),
+          normDecodedPath: normalizeUrlPath(safeDecodeUriComponent(parsed.pathname)),
+        });
+        tokens.add(parsed.href);
+        tokens.add(JSON.stringify(parsed.href).slice(1, -1));
+        tokens.add(parsed.href.replaceAll("/", "\\/"));
+        tokens.add(encodeURIComponent(parsed.href));
+      } catch {}
+    }
+  }
+  if (secretUrls.length > 0) {
+    text = text.replace(/https?:\/\/[^\s"']+/gi, (match) => {
+      const [, candidate, trailing] = match.match(/^(.*?)([),.;:\]}>`]*)$/);
+      const candidates = candidate !== match ? [candidate, match] : [match];
+      for (const raw of candidates) {
+        try {
+          const parsed = new URL(raw);
+          const normPath = normalizeUrlPath(parsed.pathname);
+          const normDecodedPath = normalizeUrlPath(safeDecodeUriComponent(parsed.pathname));
+          const matched = secretUrls.some(
+            (su) =>
+              parsed.origin === su.origin &&
+              (normPath === su.normPath ||
+                normDecodedPath === su.normDecodedPath ||
+                (su.normPath !== "/" &&
+                  (normPath.startsWith(`${su.normPath}/`) ||
+                    normDecodedPath.startsWith(`${su.normDecodedPath}/`)))),
+          );
+          if (matched) {
+            return raw === match ? "[REDACTED]" : `[REDACTED]${trailing}`;
+          }
+        } catch {}
+      }
+      return match;
+    });
+  }
+  text = text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s"'?#]+@/gi, "$1[REDACTED]@");
+  for (const token of [...tokens].sort((a, b) => b.length - a.length)) {
+    text = text.replaceAll(token, "[REDACTED]");
+  }
+  return text.replace(/Bearer\s+[^\s"']+/gi, "Bearer [REDACTED]");
+}
+
+function cfgSecrets(cfg) {
+  return [cfg?.grokbSecret, cfg?.misskeyToken, cfg?.hookSecret, cfg?.grokbUrl];
+}
+
 function isRateLimitWriteError(err) {
-  return err?.status === 429 || /429|too many|one write|1 write|rate/i.test(String(err));
+  const msg = String(err);
+  if (
+    /too many (?:api requests|subrequests)|\b(?:daily|per\s+day|day\s+limit|account|plan|free\s+tier|monthly|quota)\b/i.test(
+      msg,
+    )
+  ) {
+    return false;
+  }
+  return /\b(?:1|one)\s+write\b|per\s+second|same\s+key/i.test(msg);
+}
+
+async function kvGetMany(storage, keys) {
+  if (keys.length === 0) return new Map();
+  if (keys.length === 1) {
+    return new Map([[keys[0], await storage.get(keys[0])]]);
+  }
+  if (keys.length > MAX_KV_BULK_GET) {
+    const merged = new Map();
+    for (let i = 0; i < keys.length; i += MAX_KV_BULK_GET) {
+      const part = await kvGetMany(storage, keys.slice(i, i + MAX_KV_BULK_GET));
+      for (const [k, v] of part) merged.set(k, v);
+    }
+    return merged;
+  }
+  try {
+    const bulk = await storage.get(keys);
+    if (bulk instanceof Map) return bulk;
+  } catch (e) {
+    if (!(e instanceof TypeError)) throw e;
+  }
+  return new Map(await Promise.all(keys.map(async (k) => [k, await storage.get(k)])));
 }
 
 function trackInFlightQuota(key, attemptId, seq, base, ledgerId) {
@@ -123,6 +248,18 @@ function trimEnvValue(v) {
   return v.replace(/^ +| +$/g, "");
 }
 
+function isLoopbackHost(hostname) {
+  const host = hostname.toLowerCase();
+  return (
+    host === "localhost" ||
+    host === "[::1]" ||
+    host === "::1" ||
+    /^127\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/.test(
+      host,
+    )
+  );
+}
+
 function parseRawHttpUrl(raw) {
   if (typeof raw !== "string" || !raw) return null;
   if (/[\u0000-\u001f\u007f\s]/.test(raw) || raw.includes("\\")) return null;
@@ -139,6 +276,9 @@ function parseRawHttpUrl(raw) {
     return null;
   }
   if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+    return null;
+  }
+  if (parsed.protocol === "http:" && !isLoopbackHost(parsed.hostname)) {
     return null;
   }
   if (parsed.username || parsed.password) return null;
@@ -185,42 +325,68 @@ function validateHttpUrl(raw, name) {
   return raw;
 }
 
+function validateRequiredSecret(v, name) {
+  if (typeof v !== "string" || v.trim() === "") {
+    throw new Error(`missing ${name}`);
+  }
+  if (!VISIBLE_ASCII_SECRET_RE.test(v)) {
+    throw new Error(`invalid ${name}`);
+  }
+  return v;
+}
+
+function validateOptionalSecret(v, name) {
+  if (v == null || v === "") return "";
+  if (typeof v !== "string" || !VISIBLE_ASCII_SECRET_RE.test(v)) {
+    throw new Error(`invalid ${name}`);
+  }
+  return v;
+}
+
+function normalizeUsername(v) {
+  return typeof v === "string" ? v.trim().replace(/^@/, "").toLowerCase() : "";
+}
+
 export function config(env) {
   const rawGrokbUrl = trimEnvValue(env.GROKBOT_WEBHOOK_URL);
   const rawMisskey = trimEnvValue(env.MISSKEY_HOST) || trimEnvValue(env.MISSKEY_ORIGIN);
-  for (const [k, v] of [
-    ["GROKBOT_WEBHOOK_URL", rawGrokbUrl],
-    ["GROKBOT_WEBHOOK_SECRET", env.GROKBOT_WEBHOOK_SECRET],
-    ["MISSKEY_HOOK_SECRET", env.MISSKEY_HOOK_SECRET],
-    ["misskey host", rawMisskey],
-  ]) {
-    if (!v) throw new Error(`missing ${k}`);
-  }
+  if (!rawGrokbUrl) throw new Error("missing GROKBOT_WEBHOOK_URL");
+  const grokbSecret = validateRequiredSecret(env.GROKBOT_WEBHOOK_SECRET, "GROKBOT_WEBHOOK_SECRET");
+  const hookSecret = validateRequiredSecret(env.MISSKEY_HOOK_SECRET, "MISSKEY_HOOK_SECRET");
+  if (!rawMisskey) throw new Error("missing misskey host");
 
   const grokbUrl = validateHttpUrl(rawGrokbUrl, "GROKBOT_WEBHOOK_URL");
+  if (/\/YOUR_ROUTINE_ID(?:\/|$)/.test(new URL(grokbUrl).pathname)) {
+    throw new Error("invalid GROKBOT_WEBHOOK_URL");
+  }
   const misskey = normalizeMisskeyOrigin(rawMisskey);
+  const misskeyToken = validateOptionalSecret(env.MISSKEY_TOKEN, "MISSKEY_TOKEN");
 
-  const ownerUserId = env.MISSKEY_OWNER_USER_ID || "";
-  const ownerUsername = env.MISSKEY_OWNER_USERNAME || "";
+  const ownerUserId =
+    typeof env.MISSKEY_OWNER_USER_ID === "string" ? env.MISSKEY_OWNER_USER_ID.trim() : "";
+  const ownerUsername = normalizeUsername(env.MISSKEY_OWNER_USERNAME);
   const hasOwnerId = !PLACEHOLDER_OWNER_IDS.has(ownerUserId);
   const hasOwnerName = !PLACEHOLDER_OWNER_NAMES.has(ownerUsername);
   if (!hasOwnerId && !hasOwnerName) {
     throw new Error("missing owner: set MISSKEY_OWNER_USER_ID or MISSKEY_OWNER_USERNAME");
   }
-  const hasBotId = !PLACEHOLDER_BOT_IDS.has(env.MISSKEY_BOT_USER_ID || "");
+  const botUserId =
+    typeof env.MISSKEY_BOT_USER_ID === "string" ? env.MISSKEY_BOT_USER_ID.trim() : "";
+  const hasBotId = !PLACEHOLDER_BOT_IDS.has(botUserId);
+  const botUsername = normalizeUsername(env.MISSKEY_BOT_USERNAME);
 
   return {
     grokbUrl,
-    grokbSecret: env.GROKBOT_WEBHOOK_SECRET,
-    hookSecret: env.MISSKEY_HOOK_SECRET,
+    grokbSecret,
+    hookSecret,
     misskey,
-    botUserId: hasBotId ? env.MISSKEY_BOT_USER_ID : "",
-    botUsername: hasBotId ? "" : (env.MISSKEY_BOT_USERNAME || ""),
+    botUserId: hasBotId ? botUserId : "",
+    botUsername: hasBotId ? "" : botUsername,
     ownerUserId: hasOwnerId ? ownerUserId : "",
     ownerUsername: hasOwnerId ? "" : ownerUsername,
     allowMutual: env.ALLOW_MUTUAL_FOLLOWS === "true",
     allowDm: env.ALLOW_DM === "true",
-    misskeyToken: env.MISSKEY_TOKEN || "",
+    misskeyToken,
     enableAck: env.ENABLE_ACK_REACTION === "true",
     rateLimit: env.RATE_LIMIT ?? null,
   };
@@ -342,22 +508,33 @@ export function normalizeNoteEvent(payload, misskeyOrigin, options = {}) {
 export function isOwner(user, cfg) {
   if (!user?.id) return false;
   if (cfg.ownerUserId) return user.id === cfg.ownerUserId;
-  if (cfg.ownerUsername) return user.username === cfg.ownerUsername && user.host == null;
+  if (cfg.ownerUsername) {
+    return (
+      user.host === null &&
+      typeof user.username === "string" &&
+      user.username.toLowerCase() === cfg.ownerUsername
+    );
+  }
   return false;
 }
 
 export function isBotOrSelf(user, cfg) {
   if (!user) return true;
   if (user.isBot === true) return true;
-  if (cfg.botUserId && user.id === cfg.botUserId) return true;
-  if (cfg.botUsername && user.host == null && user.username === cfg.botUsername) return true;
-  return false;
+  return isBotAccount(user, cfg);
 }
 
 export function isBotAccount(user, cfg) {
   if (!user) return false;
   if (cfg.botUserId && user.id === cfg.botUserId) return true;
-  if (cfg.botUsername && user.host == null && user.username === cfg.botUsername) return true;
+  if (
+    cfg.botUsername &&
+    user.host === null &&
+    typeof user.username === "string" &&
+    user.username.toLowerCase() === cfg.botUsername
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -516,14 +693,14 @@ async function readQuotaCheckpoints(storage, key, rawCkpt0) {
   const ledgerIds = first.ledgerId ? [first.ledgerId] : [];
   let idx = 1;
   for (;;) {
-    const batch = await Promise.all(
-      Array.from({ length: QUOTA_CHECKPOINT_BATCH }, (_, i) =>
-        storage.get(`${QUOTA_CHECKPOINT_PREFIX}${key}:${idx + i}`),
-      ),
+    const batchKeys = Array.from(
+      { length: QUOTA_CHECKPOINT_BATCH },
+      (_, i) => `${QUOTA_CHECKPOINT_PREFIX}${key}:${idx + i}`,
     );
+    const batchMap = await kvGetMany(storage, batchKeys);
     let stopped = false;
-    for (const raw of batch) {
-      const parsed = parseQuotaCheckpoint(raw);
+    for (const k of batchKeys) {
+      const parsed = parseQuotaCheckpoint(batchMap.get(k));
       if (!parsed) {
         stopped = true;
         break;
@@ -539,11 +716,12 @@ async function readQuotaCheckpoints(storage, key, rawCkpt0) {
 }
 
 async function inspectQuota(storage, key, now = Date.now(), { writeCheckpoints = false } = {}) {
-  const [rawBase, rawMain, rawCkpt0] = await Promise.all([
-    storage.get(`${QUOTA_BASE_PREFIX}${key}`),
-    storage.get(key),
-    storage.get(`${QUOTA_CHECKPOINT_PREFIX}${key}:0`),
-  ]);
+  const baseKey = `${QUOTA_BASE_PREFIX}${key}`;
+  const ckpt0Key = `${QUOTA_CHECKPOINT_PREFIX}${key}:0`;
+  const initialMap = await kvGetMany(storage, [baseKey, key, ckpt0Key]);
+  const rawBase = initialMap.get(baseKey);
+  const rawMain = initialMap.get(key);
+  const rawCkpt0 = initialMap.get(ckpt0Key);
   const parsedBase = parseQuotaBase(rawBase);
   const main = parseKvCount(rawMain);
   const inFlight = inFlightQuotaClaims.get(key) ?? null;
@@ -565,14 +743,14 @@ async function inspectQuota(storage, key, now = Date.now(), { writeCheckpoints =
   let seq = checkpointEndSeq + 1;
 
   for (;;) {
-    const batch = await Promise.all(
-      Array.from({ length: QUOTA_SCAN_BATCH }, (_, i) =>
-        storage.get(`${QUOTA_CLAIM_PREFIX}${key}:${seq + i}`),
-      ),
+    const batchKeys = Array.from(
+      { length: QUOTA_SCAN_BATCH },
+      (_, i) => `${QUOTA_CLAIM_PREFIX}${key}:${seq + i}`,
     );
+    const batchMap = await kvGetMany(storage, batchKeys);
     let anyFound = false;
-    for (let i = 0; i < batch.length; i += 1) {
-      const parsed = parseQuotaClaim(batch[i]);
+    for (let i = 0; i < batchKeys.length; i += 1) {
+      const parsed = parseQuotaClaim(batchMap.get(batchKeys[i]));
       if (!parsed) continue;
       anyFound = true;
       const s = seq + i;
@@ -586,18 +764,19 @@ async function inspectQuota(storage, key, now = Date.now(), { writeCheckpoints =
     seq += QUOTA_SCAN_BATCH;
   }
 
-  const claimStatuses =
-    scannedClaims.length > 0
-      ? await Promise.all(
-          scannedClaims.map(async (c) => {
-            const [cancelled, done] = await Promise.all([
-              storage.get(`${QUOTA_CANCEL_PREFIX}${key}:${c.id}`),
-              storage.get(`${QUOTA_DONE_PREFIX}${key}:${c.id}`),
-            ]);
-            return { ...c, cancelled: Boolean(cancelled), done: Boolean(done) };
-          }),
-        )
-      : [];
+  let claimStatuses = [];
+  if (scannedClaims.length > 0) {
+    const statusKeys = [];
+    for (const c of scannedClaims) {
+      statusKeys.push(`${QUOTA_CANCEL_PREFIX}${key}:${c.id}`, `${QUOTA_DONE_PREFIX}${key}:${c.id}`);
+    }
+    const statusMap = await kvGetMany(storage, statusKeys);
+    claimStatuses = scannedClaims.map((c) => ({
+      ...c,
+      cancelled: Boolean(statusMap.get(`${QUOTA_CANCEL_PREFIX}${key}:${c.id}`)),
+      done: Boolean(statusMap.get(`${QUOTA_DONE_PREFIX}${key}:${c.id}`)),
+    }));
+  }
 
   const local = await resolveLedgerRecord(storage, key, observedLedgerIds, now);
 
@@ -729,6 +908,8 @@ async function inspectQuota(storage, key, now = Date.now(), { writeCheckpoints =
     inFlightCount,
     active,
     committed,
+    activeIds,
+    committedIds,
     checkpointEndSeq,
     nextSeq: Math.max(highestKvSeq, localMaxSeq) + 1,
     seenSeqs,
@@ -742,18 +923,25 @@ export async function hasDailySlot(storage, userId, now = Date.now()) {
     const state = await inspectQuota(storage, key, now);
     return state.active < DAILY_LIMIT;
   } catch (e) {
-    console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
+    console.warn(JSON.stringify({ error: "rate-limit-storage", detail: sanitizeErrorDetail(e) }));
     return false;
   }
 }
 
 export async function takeDailySlot(storage, userId, now = Date.now()) {
-  const reservation = await reserveDailySlot(storage, userId, now);
-  if (!reservation) return false;
-  return reservation.settle(true);
+  const slot = await reserveDailySlot(storage, userId, now);
+  if (!slot.ok) return false;
+  return slot.reservation.settle(true);
 }
 
-async function reserveDailySlot(storage, userId, now = Date.now()) {
+async function reserveDailySlot(
+  storage,
+  userId,
+  now = Date.now(),
+  secrets = [],
+  preferredAttemptId = null,
+  deadlineAt = null,
+) {
   const key = dailyRateKey(userId, now);
   return withKeyLock(dailyRateLocks, key, async () => {
     try {
@@ -765,6 +953,9 @@ async function reserveDailySlot(storage, userId, now = Date.now()) {
 
       for (let attempt = 0; attempt < MAX_QUOTA_RESERVE_ATTEMPTS; attempt += 1) {
         const state = await inspectQuota(storage, key, now, { writeCheckpoints: true });
+        if (deadlineAt != null && Date.now() >= deadlineAt) {
+          return { ok: false, reason: "deadline-exceeded" };
+        }
         let unseenActive = 0;
         for (const s of collidedSeqs) {
           if (s > state.checkpointEndSeq && !state.seenSeqs.has(s)) {
@@ -777,7 +968,7 @@ async function reserveDailySlot(storage, userId, now = Date.now()) {
           baseLedgerActive + unseenActive,
           state.main + state.inFlightCount,
         );
-        if (effectiveActive >= DAILY_LIMIT) return null;
+        if (effectiveActive >= DAILY_LIMIT) return { ok: false, reason: "rate-limited" };
 
         const ledgerId = state.ledgerId ?? lockedLedgerId ?? crypto.randomUUID();
         if (!state.initialized && !baseConfirmed) {
@@ -805,8 +996,13 @@ async function reserveDailySlot(storage, userId, now = Date.now()) {
               lockedBase = effectiveBase;
               lockedLedgerId = ledgerId;
             } else {
-              console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
-              return null;
+              console.warn(
+                JSON.stringify({
+                  error: "rate-limit-storage",
+                  detail: sanitizeErrorDetail(e, secrets),
+                }),
+              );
+              return { ok: false, reason: "rate-limit-unavailable" };
             }
           }
         } else if (state.initialized) {
@@ -816,10 +1012,14 @@ async function reserveDailySlot(storage, userId, now = Date.now()) {
         }
 
         const targetSeq = Math.max(state.nextSeq, minSeq);
-        const attemptId = crypto.randomUUID();
+        const attemptId = preferredAttemptId || crypto.randomUUID();
         const claimKey = `${QUOTA_CLAIM_PREFIX}${key}:${targetSeq}`;
         const claimBase = lockedBase ?? effectiveBase;
         const claimLedgerId = lockedLedgerId ?? ledgerId;
+
+        if (deadlineAt != null && Date.now() >= deadlineAt) {
+          return { ok: false, reason: "deadline-exceeded" };
+        }
 
         try {
           await storage.put(claimKey, formatQuotaClaim(attemptId, claimBase, claimLedgerId), {
@@ -837,8 +1037,13 @@ async function reserveDailySlot(storage, userId, now = Date.now()) {
             minSeq = targetSeq + 1;
             continue;
           }
-          console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
-          return null;
+          console.warn(
+            JSON.stringify({
+              error: "rate-limit-storage",
+              detail: sanitizeErrorDetail(e, secrets),
+            }),
+          );
+          return { ok: false, reason: "rate-limit-unavailable" };
         }
 
         const entry =
@@ -857,20 +1062,52 @@ async function reserveDailySlot(storage, userId, now = Date.now()) {
         trackInFlightQuota(key, attemptId, targetSeq, claimBase, claimLedgerId);
 
         let settled = false;
+        let cancelledLocally = false;
+        function markCancelled() {
+          if (cancelledLocally) return;
+          cancelledLocally = true;
+          entry.active.delete(attemptId);
+          entry.committed.delete(attemptId);
+          entry.cancelled.set(attemptId, targetSeq);
+          untrackInFlightQuota(key, attemptId);
+        }
         return {
-          key,
-          async settle(commit) {
-            if (settled) return false;
-            settled = true;
-            return withKeyLock(dailyRateLocks, key, async () => {
-              try {
-                if (commit === true) {
+          ok: true,
+          reservation: {
+            key,
+            markCancelled,
+            async settle(commit) {
+              if (settled) return false;
+              settled = true;
+              if (commit !== true) {
+                markCancelled();
+                try {
+                  await storage.put(`${QUOTA_CANCEL_PREFIX}${key}:${attemptId}`, "1", {
+                    expirationTtl: 86_400,
+                  });
+                } catch (e) {
+                  console.warn(
+                    JSON.stringify({
+                      error: "rate-limit-storage",
+                      detail: sanitizeErrorDetail(e, secrets),
+                    }),
+                  );
+                }
+                return false;
+              }
+              return withKeyLock(dailyRateLocks, key, async () => {
+                try {
                   try {
                     await storage.put(`${QUOTA_DONE_PREFIX}${key}:${attemptId}`, "1", {
                       expirationTtl: 86_400,
                     });
                   } catch (e) {
-                    console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
+                    console.warn(
+                      JSON.stringify({
+                        error: "rate-limit-storage",
+                        detail: sanitizeErrorDetail(e, secrets),
+                      }),
+                    );
                     return false;
                   }
                   entry.committed.set(attemptId, targetSeq);
@@ -878,128 +1115,238 @@ async function reserveDailySlot(storage, userId, now = Date.now()) {
                     const after = await inspectQuota(storage, key, now);
                     await storage.put(key, String(after.committed), { expirationTtl: 86_400 });
                   } catch (e) {
-                    console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
+                    console.warn(
+                      JSON.stringify({
+                        error: "rate-limit-storage",
+                        detail: sanitizeErrorDetail(e, secrets),
+                      }),
+                    );
                   }
                   return true;
+                } finally {
+                  untrackInFlightQuota(key, attemptId);
                 }
-                entry.active.delete(attemptId);
-                entry.committed.delete(attemptId);
-                try {
-                  await storage.put(`${QUOTA_CANCEL_PREFIX}${key}:${attemptId}`, "1", {
-                    expirationTtl: 86_400,
-                  });
-                  entry.cancelled.set(attemptId, targetSeq);
-                } catch (e) {
-                  console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
-                }
-                return false;
-              } finally {
-                untrackInFlightQuota(key, attemptId);
-              }
-            });
+              });
+            },
           },
         };
       }
-      return null;
+      return { ok: false, reason: "rate-limit-unavailable" };
     } catch (e) {
-      console.warn(JSON.stringify({ error: "rate-limit-storage", detail: String(e) }));
-      return null;
+      console.warn(
+        JSON.stringify({ error: "rate-limit-storage", detail: sanitizeErrorDetail(e, secrets) }),
+      );
+      return { ok: false, reason: "rate-limit-unavailable" };
     }
   });
 }
 
-async function markSeenNote(storage, noteId) {
+async function markSeenNote(storage, noteId, secrets = []) {
   try {
     await storage.put(`${SEEN_NOTE_PREFIX}${noteId}`, "1", { expirationTtl: SEEN_NOTE_TTL_SECONDS });
   } catch (e) {
-    console.warn(JSON.stringify({ error: "dedup-storage-write", detail: String(e) }));
+    console.warn(
+      JSON.stringify({ error: "dedup-storage-write", detail: sanitizeErrorDetail(e, secrets) }),
+    );
   }
 }
 
-async function claimNote(storage, noteId) {
-  if (!storage) {
-    return { ok: true, async settle() {} };
+function pruneAbandonedNoteClaims(now = Date.now()) {
+  for (const [id, expiresAt] of abandonedNoteClaims) {
+    if (expiresAt <= now) abandonedNoteClaims.delete(id);
   }
+}
+
+function markAbandonedNoteClaim(attemptId, now = Date.now()) {
+  pruneAbandonedNoteClaims(now);
+  abandonedNoteClaims.set(attemptId, now + SEEN_NOTE_TTL_SECONDS * 1000);
+}
+
+function isAbandonedNoteClaim(attemptId, now = Date.now()) {
+  pruneAbandonedNoteClaims(now);
+  return abandonedNoteClaims.has(attemptId);
+}
+
+function parseNoteClaimValue(raw) {
+  if (raw == null) return null;
+  const text = String(raw);
+  if (!text) return null;
+  const firstSep = text.indexOf("|");
+  if (firstSep === -1) return { id: text, createdAt: null, quotaKey: null };
+  const secondSep = text.indexOf("|", firstSep + 1);
+  if (secondSep === -1) return { id: text, createdAt: null, quotaKey: null };
+  const id = text.slice(0, firstSep);
+  const createdAt = parseInt(text.slice(firstSep + 1, secondSep), 10);
+  const quotaKey = text.slice(secondSep + 1) || null;
+  if (!id || !Number.isFinite(createdAt) || !quotaKey) {
+    return { id: text, createdAt: null, quotaKey: null };
+  }
+  return { id, createdAt, quotaKey };
+}
+
+async function isOrphanedQuotaNoteClaim(storage, entry, now, quotaCache) {
+  if (
+    !entry?.quotaKey ||
+    entry.createdAt == null ||
+    now - entry.createdAt < ORPHAN_CLAIM_GRACE_MS
+  ) {
+    return false;
+  }
+  try {
+    let state = quotaCache.get(entry.quotaKey);
+    if (!state) {
+      state = await inspectQuota(storage, entry.quotaKey, now);
+      quotaCache.set(entry.quotaKey, state);
+    }
+    if (state.activeIds.has(entry.id) || state.committedIds.has(entry.id)) {
+      return false;
+    }
+    if (
+      state.checkpointEndSeq > 0 &&
+      Boolean(await storage.get(`${QUOTA_DONE_PREFIX}${entry.quotaKey}:${entry.id}`))
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const NOOP_NOTE_CLAIM = {
+  ok: true,
+  createdAt: null,
+  markAbandoned() {},
+  async settle() {},
+};
+
+async function claimNote(storage, noteId, secrets = [], quotaKey = null) {
+  if (!storage) {
+    return NOOP_NOTE_CLAIM;
+  }
+  const seenKey = `${SEEN_NOTE_PREFIX}${noteId}`;
+  const claimKeys = Array.from(
+    { length: MAX_NOTE_CLAIMS },
+    (_, i) => `${NOTE_CLAIM_PREFIX}${noteId}:${i + 1}`,
+  );
+  const snapshotKeys = [seenKey, ...claimKeys];
   try {
     let minFreeSeq = 0;
     for (let attempt = 0; attempt < MAX_NOTE_CLAIMS; attempt += 1) {
-      if (Boolean(await storage.get(`${SEEN_NOTE_PREFIX}${noteId}`))) {
+      const quotaCache = new Map();
+      const snapshot = await kvGetMany(storage, snapshotKeys);
+      if (Boolean(snapshot.get(seenKey))) {
         return { ok: false };
       }
-      const existingIds = await Promise.all(
-        Array.from({ length: MAX_NOTE_CLAIMS }, (_, i) =>
-          storage.get(`${NOTE_CLAIM_PREFIX}${noteId}:${i + 1}`),
-        ),
-      );
+      const now = Date.now();
       const occupied = [];
-      let freeSeq = null;
+      let maxOccupiedSeq = 0;
       for (let i = 0; i < MAX_NOTE_CLAIMS; i += 1) {
-        if (existingIds[i]) {
-          occupied.push({ seq: i + 1, id: existingIds[i] });
-        } else if (freeSeq == null && i + 1 > minFreeSeq) {
-          freeSeq = i + 1;
+        const parsed = parseNoteClaimValue(snapshot.get(claimKeys[i]));
+        if (parsed) {
+          const seq = i + 1;
+          occupied.push({ seq, ...parsed });
+          maxOccupiedSeq = seq;
         }
       }
       if (occupied.length > 0) {
-        const cancels = await Promise.all(
-          occupied.map(({ id }) => storage.get(`${NOTE_CANCEL_PREFIX}${noteId}:${id}`)),
-        );
-        if (cancels.some((c) => !c)) {
-          return { ok: false };
+        const toCheck = occupied.filter((entry) => !isAbandonedNoteClaim(entry.id, now));
+        if (toCheck.length > 0) {
+          const cancelKeys = toCheck.map(({ id }) => `${NOTE_CANCEL_PREFIX}${noteId}:${id}`);
+          const cancels = await kvGetMany(storage, cancelKeys);
+          for (let i = 0; i < toCheck.length; i += 1) {
+            if (cancels.get(cancelKeys[i])) continue;
+            if (!(await isOrphanedQuotaNoteClaim(storage, toCheck[i], now, quotaCache))) {
+              return { ok: false };
+            }
+          }
         }
       }
-      if (freeSeq == null) {
+
+      const candidateSeq = Math.max(minFreeSeq, maxOccupiedSeq) + 1;
+      if (candidateSeq > MAX_NOTE_CLAIMS) {
         return { ok: false };
       }
-      const claimKey = `${NOTE_CLAIM_PREFIX}${noteId}:${freeSeq}`;
+
+      const claimKey = claimKeys[candidateSeq - 1];
       const attemptId = crypto.randomUUID();
+      const claimCreatedAt = Date.now();
+      const claimValue = quotaKey ? `${attemptId}|${claimCreatedAt}|${quotaKey}` : attemptId;
       try {
-        await storage.put(claimKey, attemptId, { expirationTtl: SEEN_NOTE_TTL_SECONDS });
+        await storage.put(claimKey, claimValue, { expirationTtl: SEEN_NOTE_TTL_SECONDS });
       } catch (e) {
         let winner = null;
         try {
           winner = await storage.get(claimKey);
         } catch (readErr) {
           if (isRateLimitWriteError(e)) {
+            console.warn(JSON.stringify({ error: "dedup-write-throttled", noteId }));
             return { ok: false };
           }
-          console.warn(JSON.stringify({ error: "dedup-storage-write", detail: String(readErr) }));
-          return { ok: true, async settle() {} };
+          console.warn(
+            JSON.stringify({
+              error: "dedup-storage-write",
+              detail: sanitizeErrorDetail(readErr, secrets),
+            }),
+          );
+          return NOOP_NOTE_CLAIM;
         }
-        if (winner) {
-          let cancelled = null;
-          try {
-            cancelled = await storage.get(`${NOTE_CANCEL_PREFIX}${noteId}:${winner}`);
-          } catch {
+        const parsedWinner = parseNoteClaimValue(winner);
+        if (parsedWinner) {
+          const winnerNow = Date.now();
+          let winnerCancelled = isAbandonedNoteClaim(parsedWinner.id, winnerNow);
+          if (!winnerCancelled) {
+            let cancelled = null;
+            try {
+              cancelled = await storage.get(`${NOTE_CANCEL_PREFIX}${noteId}:${parsedWinner.id}`);
+            } catch {
+              return { ok: false };
+            }
+            winnerCancelled =
+              Boolean(cancelled) ||
+              (await isOrphanedQuotaNoteClaim(storage, parsedWinner, winnerNow, quotaCache));
+          }
+          if (!winnerCancelled) {
             return { ok: false };
           }
-          if (!cancelled) {
-            return { ok: false };
-          }
-          minFreeSeq = freeSeq;
+          minFreeSeq = candidateSeq;
           continue;
         }
         if (isRateLimitWriteError(e)) {
+          console.warn(JSON.stringify({ error: "dedup-write-throttled", noteId }));
           return { ok: false };
         }
-        console.warn(JSON.stringify({ error: "dedup-storage-write", detail: String(e) }));
-        return { ok: true, async settle() {} };
+        console.warn(
+          JSON.stringify({ error: "dedup-storage-write", detail: sanitizeErrorDetail(e, secrets) }),
+        );
+        return NOOP_NOTE_CLAIM;
       }
       let settled = false;
       return {
         ok: true,
+        attemptId,
+        createdAt: claimCreatedAt,
+        markAbandoned() {
+          markAbandonedNoteClaim(attemptId);
+        },
         async settle(commit) {
           if (settled) return;
           settled = true;
           if (commit) {
-            await markSeenNote(storage, noteId);
+            await markSeenNote(storage, noteId, secrets);
           } else {
             try {
               await storage.put(`${NOTE_CANCEL_PREFIX}${noteId}:${attemptId}`, "1", {
                 expirationTtl: SEEN_NOTE_TTL_SECONDS,
               });
             } catch (e) {
-              console.warn(JSON.stringify({ error: "dedup-storage-write", detail: String(e) }));
+              markAbandonedNoteClaim(attemptId);
+              console.warn(
+                JSON.stringify({
+                  error: "dedup-storage-write",
+                  detail: sanitizeErrorDetail(e, secrets),
+                }),
+              );
             }
           }
         },
@@ -1007,8 +1354,10 @@ async function claimNote(storage, noteId) {
     }
     return { ok: false };
   } catch (e) {
-    console.warn(JSON.stringify({ error: "dedup-storage-read", detail: String(e) }));
-    return { ok: true, async settle() {} };
+    console.warn(
+      JSON.stringify({ error: "dedup-storage-read", detail: sanitizeErrorDetail(e, secrets) }),
+    );
+    return NOOP_NOTE_CLAIM;
   }
 }
 
@@ -1050,13 +1399,25 @@ async function misskeyApi(cfg, endpoint, token, params = {}, signal) {
       Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify(params),
+    redirect: "manual",
     signal,
   });
-  if (!res.ok) throw new Error(`misskey ${endpoint} ${res.status}`);
-  return res.status === 204 ? null : res.json();
+  if (!res.ok) {
+    try {
+      await res.body?.cancel();
+    } catch {}
+    throw new Error(`misskey ${endpoint} ${res.status}`);
+  }
+  if (res.status === 204) {
+    try {
+      await res.body?.cancel();
+    } catch {}
+    return null;
+  }
+  return res.json();
 }
 
-async function forwardToGrokBot(cfg, body) {
+async function forwardToGrokBot(cfg, body, timeoutMs = FORWARD_TIMEOUT_MAX_MS) {
   try {
     const res = await fetch(cfg.grokbUrl, {
       method: "POST",
@@ -1066,22 +1427,32 @@ async function forwardToGrokBot(cfg, body) {
         Authorization: `Bearer ${cfg.grokbSecret}`,
       },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(15_000),
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs),
     });
+    try {
+      await res.body?.cancel();
+    } catch {}
     return res;
   } catch (e) {
-    console.warn(JSON.stringify({ error: "grokb-forward-failed", detail: String(e) }));
-    return new Response(null, { status: 502 });
+    console.warn(
+      JSON.stringify({
+        error: "grokb-forward-failed",
+        detail: sanitizeErrorDetail(e, cfgSecrets(cfg)),
+      }),
+    );
+    const status = e?.name === "TimeoutError" || e?.name === "AbortError" ? 504 : 502;
+    return new Response(null, { status });
   }
 }
 
 function grokRelayResponse(res) {
   const status =
-    res.status === 204 || res.status === 205 || res.status === 304
-      ? res.ok
-        ? 200
-        : 502
-      : res.status;
+    res.status === 204 || res.status === 205
+      ? 200
+      : (res.status >= 300 && res.status < 400) || res.status < 200 || res.status > 599
+        ? 502
+        : res.status;
   return Response.json({ ok: res.ok, forwarded: res.ok, upstreamStatus: res.status }, { status });
 }
 
@@ -1094,7 +1465,9 @@ async function maybeAck(cfg, noteId, ctx) {
     { noteId, reaction: "👀" },
     AbortSignal.timeout(5_000),
   ).catch((e) => {
-    console.warn(JSON.stringify({ error: "ack-failed", detail: String(e) }));
+    console.warn(
+      JSON.stringify({ error: "ack-failed", detail: sanitizeErrorDetail(e, cfgSecrets(cfg)) }),
+    );
   });
   ctx.waitUntil(work);
 }
@@ -1107,6 +1480,7 @@ async function checkActorPermission(user, cfg) {
   }
 
   if (!cfg.misskeyToken) {
+    console.warn(JSON.stringify({ error: "mutual-mode-missing-token" }));
     return { allowed: false, reason: "mutual-mode-missing-token" };
   }
 
@@ -1117,10 +1491,16 @@ async function checkActorPermission(user, cfg) {
       "users/relation",
       cfg.misskeyToken,
       { userId: user.id },
-      AbortSignal.timeout(5_000),
+      AbortSignal.timeout(RELATION_TIMEOUT_MS),
     );
     if (Array.isArray(relation)) [relation] = relation;
-  } catch {
+  } catch (e) {
+    console.warn(
+      JSON.stringify({
+        error: "relation-check-failed",
+        detail: sanitizeErrorDetail(e, cfgSecrets(cfg)),
+      }),
+    );
     return { allowed: false, reason: "relation-unavailable", status: 503 };
   }
 
@@ -1139,12 +1519,36 @@ export async function authorizeActor(user, cfg, now = Date.now()) {
     return { allowed: true, reservation: null };
   }
 
-  const reservation = await reserveDailySlot(cfg.rateLimit, user.id, now);
-  if (!reservation) return { allowed: false, reason: "rate-limited" };
-  return { allowed: true, reservation };
+  const slot = await reserveDailySlot(cfg.rateLimit, user.id, now, cfgSecrets(cfg));
+  if (!slot.ok) {
+    return slot.reason === "rate-limit-unavailable"
+      ? { allowed: false, reason: "rate-limit-unavailable", status: 503 }
+      : { allowed: false, reason: "rate-limited" };
+  }
+  return { allowed: true, reservation: slot.reservation };
 }
 
-export async function processNoteEvent(cfg, payload, ctx) {
+async function awaitWithinDeadline(work, budgetMs, ctx) {
+  if (budgetMs <= 0) {
+    ctx?.waitUntil?.(work);
+    return;
+  }
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(true), budgetMs);
+  });
+  let timedOut = false;
+  try {
+    timedOut = await Promise.race([work.then(() => false), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (timedOut) {
+    ctx?.waitUntil?.(work);
+  }
+}
+
+export async function processNoteEvent(cfg, payload, ctx, startedAt = Date.now()) {
   if (isDuplicateNoteEvent(payload, cfg)) {
     return ignored("duplicate-mention");
   }
@@ -1166,8 +1570,10 @@ export async function processNoteEvent(cfg, payload, ctx) {
   }
   inFlightNotes.add(note.id);
 
+  const secrets = cfgSecrets(cfg);
   let noteClaim = null;
   let reservation = null;
+  let commit = false;
   try {
     const perm = await checkActorPermission(user, cfg);
     if (!perm.allowed) {
@@ -1177,22 +1583,86 @@ export async function processNoteEvent(cfg, payload, ctx) {
       return ignored(perm.reason);
     }
 
+    const quotaNow = !perm.isOwner && cfg.rateLimit ? Date.now() : 0;
+    const quotaKey = !perm.isOwner && cfg.rateLimit ? dailyRateKey(user.id, quotaNow) : null;
+
+    if (quotaKey) {
+      let quotaState;
+      try {
+        quotaState = await inspectQuota(cfg.rateLimit, quotaKey, quotaNow);
+      } catch (e) {
+        console.warn(
+          JSON.stringify({
+            error: "rate-limit-storage",
+            detail: sanitizeErrorDetail(e, secrets),
+          }),
+        );
+        return new Response("rate limit check unavailable", { status: 503 });
+      }
+      if (quotaState.active >= DAILY_LIMIT) {
+        return ignored("rate-limited");
+      }
+    }
+
     if (cfg.rateLimit) {
-      noteClaim = await claimNote(cfg.rateLimit, note.id);
+      noteClaim = await claimNote(cfg.rateLimit, note.id, secrets, quotaKey);
       if (!noteClaim.ok) {
         return ignored("duplicate-note");
       }
     }
 
-    if (!perm.isOwner && cfg.rateLimit) {
-      reservation = await reserveDailySlot(cfg.rateLimit, user.id);
-      if (!reservation) {
-        return ignored("rate-limited");
+    let res = null;
+    if (quotaKey) {
+      const forwardDeadlineAt =
+        Math.min(startedAt, noteClaim?.createdAt ?? startedAt) + WEBHOOK_DEADLINE_MS;
+      const slot = await reserveDailySlot(
+        cfg.rateLimit,
+        user.id,
+        quotaNow,
+        secrets,
+        noteClaim?.attemptId,
+        forwardDeadlineAt,
+      );
+      if (!slot.ok) {
+        if (slot.reason === "deadline-exceeded") {
+          console.warn(
+            JSON.stringify({
+              error: "grokb-forward-failed",
+              detail: "webhook deadline exceeded before forward",
+            }),
+          );
+          res = new Response(null, { status: 504 });
+        } else if (slot.reason === "rate-limit-unavailable") {
+          return new Response("rate limit check unavailable", { status: 503 });
+        } else {
+          return ignored("rate-limited");
+        }
+      } else {
+        reservation = slot.reservation;
       }
     }
 
-    const normalized = normalizeNoteEvent(payload, cfg.misskey, { isOwner: perm.isOwner });
-    const res = await forwardToGrokBot(cfg, normalized);
+    if (!res) {
+      const normalized = normalizeNoteEvent(payload, cfg.misskey, { isOwner: perm.isOwner });
+      const nowBeforeForward = Date.now();
+      const remainingMs = Math.min(
+        WEBHOOK_DEADLINE_MS - Math.max(0, nowBeforeForward - startedAt),
+        noteClaim?.createdAt != null
+          ? WEBHOOK_DEADLINE_MS - Math.max(0, nowBeforeForward - noteClaim.createdAt)
+          : WEBHOOK_DEADLINE_MS,
+      );
+      if (remainingMs <= 0) {
+        console.warn(
+          JSON.stringify({
+            error: "grokb-forward-failed",
+            detail: "webhook deadline exceeded before forward",
+          }),
+        );
+        res = new Response(null, { status: 504 });
+      } else {
+        res = await forwardToGrokBot(cfg, normalized, Math.min(FORWARD_TIMEOUT_MAX_MS, remainingMs));
+      }
+    }
     console.log(
       JSON.stringify({
         eventType: payload.type,
@@ -1202,23 +1672,73 @@ export async function processNoteEvent(cfg, payload, ctx) {
       }),
     );
 
-    if (reservation) await reservation.settle(res.ok);
-
+    commit = res.ok;
     if (res.ok) {
-      if (noteClaim) await noteClaim.settle(true);
       await maybeAck(cfg, note.id, ctx);
     }
     return grokRelayResponse(res);
   } finally {
-    if (reservation) await reservation.settle(false);
-    if (noteClaim?.ok) await noteClaim.settle(false);
-    inFlightNotes.delete(note.id);
+    if (!reservation && !noteClaim?.ok) {
+      inFlightNotes.delete(note.id);
+    } else {
+      if (!commit) {
+        reservation?.markCancelled?.();
+        noteClaim?.markAbandoned?.();
+        inFlightNotes.delete(note.id);
+      }
+      const settleWork = (async () => {
+        try {
+          if (reservation) await reservation.settle(commit);
+        } catch (e) {
+          console.warn(
+            JSON.stringify({
+              error: "rate-limit-storage",
+              detail: sanitizeErrorDetail(e, secrets),
+            }),
+          );
+        } finally {
+          try {
+            if (noteClaim?.ok) await noteClaim.settle(commit);
+          } catch (e) {
+            console.warn(
+              JSON.stringify({
+                error: "dedup-storage-write",
+                detail: sanitizeErrorDetail(e, secrets),
+              }),
+            );
+          } finally {
+            if (commit) {
+              inFlightNotes.delete(note.id);
+            }
+          }
+        }
+      })();
+      const settleBudgetMs = RESPONSE_DEADLINE_MS - Math.max(0, Date.now() - startedAt);
+      await awaitWithinDeadline(settleWork, settleBudgetMs, ctx);
+    }
   }
 }
 
 export default {
   async fetch(request, env, ctx) {
-    const cfg = config(env);
+    const startedAt = Date.now();
+    let cfg;
+    try {
+      cfg = config(env);
+    } catch (e) {
+      console.error(
+        JSON.stringify({
+          error: "invalid-config",
+          detail: sanitizeErrorDetail(e instanceof Error ? e.message : e, [
+            env?.GROKBOT_WEBHOOK_SECRET,
+            env?.MISSKEY_HOOK_SECRET,
+            env?.MISSKEY_TOKEN,
+            env?.GROKBOT_WEBHOOK_URL,
+          ]),
+        }),
+      );
+      return new Response("server misconfigured", { status: 500 });
+    }
     const url = new URL(request.url);
 
     if (request.method !== "POST" || (url.pathname !== "/" && url.pathname !== "/webhook")) {
@@ -1258,6 +1778,6 @@ export default {
       return ignored("not-actionable-renote");
     }
 
-    return processNoteEvent(cfg, payload, ctx);
+    return processNoteEvent(cfg, payload, ctx, startedAt);
   },
 };
