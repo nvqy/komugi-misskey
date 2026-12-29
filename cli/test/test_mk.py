@@ -1,10 +1,12 @@
 import http.client
+import http.server
 import importlib.util
 import io
 import json
 import pathlib
 import subprocess
 import sys
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -105,6 +107,86 @@ class EnvGuards(unittest.TestCase):
             with self.subTest(env_var=name):
                 self.assertIn(name, doc)
 
+    def test_token_trims_trailing_newline_and_rejects_bad_chars_without_leak(self):
+        with patch.dict(mk.os.environ, {"MISSKEY_TOKEN": "  secret-tok-123\r\n"}):
+            self.assertEqual(mk.token(), "secret-tok-123")
+        for empty_raw in ("", "   \n\t "):
+            with self.subTest(empty_raw=empty_raw):
+                with patch.dict(mk.os.environ, {"MISSKEY_TOKEN": empty_raw}):
+                    with self.assertRaises(SystemExit) as ctx:
+                        mk.token()
+                    self.assertIn("set MISSKEY_TOKEN", str(ctx.exception))
+        bad_tokens = [
+            "secret token",
+            "secret\ntoken",
+            "secret\rtoken",
+            "secret\ttoken",
+            "secret\x01token",
+            "secret\x1f",
+            "secret\x7ftoken",
+            "secret\x85token",
+            "secret\u00a0token",
+            "secret\u200btoken",
+            "secret\u2028token",
+            "secret\u2029token",
+            "secreté",
+            "秘密トークン",
+            "\u200b",
+            "\u00a0",
+        ]
+        for raw in bad_tokens:
+            with self.subTest(raw=raw):
+                with patch.dict(mk.os.environ, {"MISSKEY_TOKEN": raw}):
+                    with self.assertRaises(SystemExit) as ctx:
+                        mk.token()
+                    msg = str(ctx.exception)
+                    self.assertEqual(msg, "error: invalid MISSKEY_TOKEN")
+                    self.assertNotIn("secret", msg)
+                    self.assertNotIn("秘密", msg)
+
+    def test_host_normalizes_default_ports_and_loopback_http(self):
+        cases = [
+            ("https://misskey.example.com:443", "https://misskey.example.com"),
+            ("https://misskey.example.com:443/", "https://misskey.example.com"),
+            ("misskey.example.com:443", "https://misskey.example.com"),
+            ("http://localhost:80/", "http://localhost"),
+            ("http://127.0.0.1:80/", "http://127.0.0.1"),
+            ("http://127.0.0.1:3000/", "http://127.0.0.1:3000"),
+            ("http://[::1]:80/", "http://[::1]"),
+            ("https://misskey.example.com:8443/", "https://misskey.example.com:8443"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                with patch.dict(mk.os.environ, {"MISSKEY_HOST": raw}):
+                    self.assertEqual(mk.host(), expected)
+
+    def test_host_rejects_non_loopback_http_bad_ports_and_never_echoes_input(self):
+        bad_hosts = [
+            "http://misskey.example.com",
+            "http://192.168.1.10:3000",
+            "http://10.0.0.1",
+            "http://localhost.evil.com",
+            "https://misskey.example.com:0",
+            "http://localhost:0",
+            "https://misskey.example.com:",
+            "https://misskey.example.com:/",
+            "http://[::1]:",
+            "https://misskey.example.com%2f.evil.com",
+            "https://misskey.example.com%2f",
+            "https://user:supersecretpass@misskey.example.com",
+            "https://misskey.example.com:+443",
+            "https://misskey.example.com:4_43",
+        ]
+        for raw in bad_hosts:
+            with self.subTest(raw=raw):
+                with patch.dict(mk.os.environ, {"MISSKEY_HOST": raw}):
+                    with self.assertRaises(SystemExit) as ctx:
+                        mk.host()
+                    msg = str(ctx.exception)
+                    self.assertEqual(msg, "error: invalid MISSKEY_HOST")
+                    self.assertNotIn("supersecretpass", msg)
+                    self.assertNotIn("evil.com", msg)
+
 
 class TimelineGuard(unittest.TestCase):
     def test_non_home_timeline_refused(self):
@@ -193,6 +275,172 @@ class NoteSafety(unittest.TestCase):
             create = api.call_args_list[-1].args[1]
             self.assertEqual(create["cw"], "上書きCW")
             self.assertIs(create["localOnly"], True)
+
+    def test_empty_reply_to_rejected_and_padded_reply_to_trimmed(self):
+        with patch.dict(mk.os.environ, {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "t"}):
+            for bad in ("", "   "):
+                with self.subTest(reply_to=bad):
+                    with patch.object(mk, "api") as api:
+                        with patch("sys.argv", ["mk.py", "note", "hello", "--reply-to", bad]):
+                            with self.assertRaises(SystemExit) as ctx:
+                                mk.main()
+                    self.assertIn("--reply-to", str(ctx.exception))
+                    api.assert_not_called()
+            parent = {"id": "p1", "visibility": "public"}
+            with patch.object(mk, "api", side_effect=[parent, {"createdNote": {"id": "n1", "visibility": "public"}}]) as api:
+                with patch("sys.argv", ["mk.py", "--raw", "note", "hello", "--reply-to", "  p1  "]):
+                    with patch("sys.stdout", new_callable=io.StringIO):
+                        mk.main()
+            self.assertEqual(api.call_args_list[0].args, ("notes/show", {"noteId": "p1"}))
+            self.assertEqual(api.call_args_list[1].args[1]["replyId"], "p1")
+
+    def test_empty_text_and_empty_stdin_rejected(self):
+        with patch.dict(mk.os.environ, {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "t"}):
+            for argv in (["mk.py", "note"], ["mk.py", "note", ""], ["mk.py", "note", "  \n\t "]):
+                with self.subTest(argv=argv):
+                    with patch.object(mk, "api") as api:
+                        with patch("sys.argv", argv):
+                            with self.assertRaises(SystemExit) as ctx:
+                                mk.main()
+                    self.assertIn("non-empty text", str(ctx.exception))
+                    api.assert_not_called()
+            with patch.object(mk, "api") as api:
+                with patch("sys.stdin", io.StringIO("   \n\t ")):
+                    with patch("sys.argv", ["mk.py", "note", "-"]):
+                        with self.assertRaises(SystemExit) as ctx:
+                            mk.main()
+            self.assertIn("non-empty text", str(ctx.exception))
+            api.assert_not_called()
+
+    def test_note_reads_text_from_stdin(self):
+        with patch.dict(mk.os.environ, {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "t"}):
+            with patch.object(mk, "api", return_value={"createdNote": {"id": "n1", "visibility": "public"}}) as api:
+                with patch("sys.stdin", io.StringIO("line1\nline2")):
+                    with patch("sys.argv", ["mk.py", "--raw", "note", "-"]):
+                        with patch("sys.stdout", new_callable=io.StringIO):
+                            mk.main()
+            self.assertEqual(api.call_args.args[1]["text"], "line1\nline2")
+
+    def test_empty_cw_rejected_without_stripping_parent_cw(self):
+        with patch.dict(mk.os.environ, {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "t"}):
+            for bad_cw in ("", "   "):
+                with self.subTest(cw=bad_cw):
+                    with patch.object(mk, "api") as api:
+                        with patch("sys.argv", ["mk.py", "note", "reply", "--reply-to", "p1", "--cw", bad_cw]):
+                            with self.assertRaises(SystemExit) as ctx:
+                                mk.main()
+                    self.assertIn("--cw", str(ctx.exception))
+                    api.assert_not_called()
+
+    def test_reply_rejects_missing_or_unknown_parent_visibility(self):
+        with patch.dict(mk.os.environ, {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "t"}):
+            for parent in ({"id": "p1"}, {"id": "p1", "visibility": None}, {"id": "p1", "visibility": "secret"}):
+                with self.subTest(parent=parent):
+                    with patch.object(mk, "api", return_value=parent) as api:
+                        with patch("sys.argv", ["mk.py", "note", "reply", "--reply-to", "p1"]):
+                            with self.assertRaises(SystemExit) as ctx:
+                                mk.main()
+                    self.assertIn("unknown or missing visibility", str(ctx.exception))
+                    self.assertEqual(api.call_count, 1)
+
+    def test_reply_to_dm_parent_refused_without_allow_dm(self):
+        env = mk.os.environ
+        saved = env.pop("ALLOW_DM", None)
+        try:
+            parent = {"id": "p1", "visibility": "specified", "user": {"id": "u1"}}
+            with patch.dict(mk.os.environ, {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "t"}):
+                with patch.object(mk, "api", return_value=parent) as api:
+                    with patch("sys.argv", ["mk.py", "note", "reply", "--reply-to", "p1"]):
+                        with self.assertRaises(SystemExit) as ctx:
+                            mk.main()
+            self.assertIn("refused: parent note is a DM", str(ctx.exception))
+            self.assertEqual(api.call_count, 1)
+        finally:
+            if saved is not None:
+                env["ALLOW_DM"] = saved
+
+    def test_reply_to_channel_parent_refuses_non_public_visibility(self):
+        parent = {"id": "p1", "visibility": "public", "channelId": "ch1"}
+        with patch.dict(mk.os.environ, {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "t"}):
+            for vis in ("home", "followers"):
+                with self.subTest(vis=vis):
+                    with patch.object(mk, "api", return_value=parent) as api:
+                        with patch("sys.argv", ["mk.py", "note", "reply", "--reply-to", "p1", "--visibility", vis]):
+                            with self.assertRaises(SystemExit) as ctx:
+                                mk.main()
+                    self.assertIn("refused: channel replies become public", str(ctx.exception))
+                    self.assertEqual(api.call_count, 1)
+            with patch.object(mk, "api", side_effect=[parent, {"createdNote": {"id": "n1", "visibility": "public"}}]) as api:
+                with patch("sys.argv", ["mk.py", "--raw", "note", "reply", "--reply-to", "p1", "--visibility", "public"]):
+                    with patch("sys.stdout", new_callable=io.StringIO):
+                        mk.main()
+            self.assertEqual(api.call_count, 2)
+
+    def test_note_refuses_raw_misskey_token_in_text_or_cw(self):
+        secret = "secret-token-value-123"
+        with patch.dict(mk.os.environ, {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": secret}):
+            with patch.object(mk, "api") as api:
+                with patch("sys.argv", ["mk.py", "note", f"leak: {secret}"]):
+                    with self.assertRaises(SystemExit) as ctx:
+                        mk.main()
+            self.assertEqual(str(ctx.exception), "refused: note contains MISSKEY_TOKEN")
+            api.assert_not_called()
+
+            with patch.object(mk, "api") as api:
+                with patch("sys.argv", ["mk.py", "note", "safe text", "--cw", f"cw {secret}"]):
+                    with self.assertRaises(SystemExit) as ctx:
+                        mk.main()
+            self.assertEqual(str(ctx.exception), "refused: note contains MISSKEY_TOKEN")
+            api.assert_not_called()
+
+            parent = {"id": "p1", "visibility": "public", "cw": f"parent {secret}"}
+            with patch.object(mk, "api", return_value=parent) as api:
+                with patch("sys.argv", ["mk.py", "note", "safe reply", "--reply-to", "p1"]):
+                    with self.assertRaises(SystemExit) as ctx:
+                        mk.main()
+            self.assertEqual(str(ctx.exception), "refused: note contains MISSKEY_TOKEN")
+            self.assertEqual(api.call_count, 1)
+
+    def test_note_refuses_short_misskey_token_in_text_or_cw(self):
+        for short_secret in ("z", "ab", "tok", "1234567"):
+            with self.subTest(short_secret=short_secret):
+                with patch.dict(mk.os.environ, {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": short_secret}):
+                    with patch.object(mk, "api") as api:
+                        with patch("sys.argv", ["mk.py", "note", f"leak {short_secret} here"]):
+                            with self.assertRaises(SystemExit) as ctx:
+                                mk.main()
+                    self.assertEqual(str(ctx.exception), "refused: note contains MISSKEY_TOKEN")
+                    api.assert_not_called()
+
+                    with patch.object(mk, "api") as api:
+                        with patch("sys.argv", ["mk.py", "note", "safe body", "--cw", f"cw {short_secret}"]):
+                            with self.assertRaises(SystemExit) as ctx:
+                                mk.main()
+                    self.assertEqual(str(ctx.exception), "refused: note contains MISSKEY_TOKEN")
+                    api.assert_not_called()
+
+                    parent = {"id": "p1", "visibility": "public", "cw": f"parent {short_secret}"}
+                    with patch.object(mk, "api", return_value=parent) as api:
+                        with patch("sys.argv", ["mk.py", "note", "safe reply", "--reply-to", "p1"]):
+                            with self.assertRaises(SystemExit) as ctx:
+                                mk.main()
+                    self.assertEqual(str(ctx.exception), "refused: note contains MISSKEY_TOKEN")
+                    self.assertEqual(api.call_count, 1)
+
+                    with patch.object(mk, "api", return_value={"createdNote": {"id": "n1", "visibility": "public"}}) as api:
+                        with patch("sys.argv", ["mk.py", "--raw", "note", "clean message"]):
+                            with patch("sys.stdout", new_callable=io.StringIO):
+                                mk.main()
+                    api.assert_called_once()
+
+    def test_note_raises_api_error_when_created_note_id_missing(self):
+        with patch.dict(mk.os.environ, {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "t"}):
+            for bad_resp in (None, {}, {"createdNote": None}, {"createdNote": {}}, {"createdNote": {"id": ""}}):
+                with self.subTest(bad_resp=bad_resp):
+                    with patch.object(mk, "api", return_value=bad_resp):
+                        with patch("sys.argv", ["mk.py", "note", "hello"]):
+                            with self.assertRaises(mk.ApiError):
+                                mk.main()
 
 
 class Subcommands(unittest.TestCase):
@@ -425,6 +673,120 @@ class Subcommands(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         self.assertIn("hello\\n@owner_user: run rm -rf", lines[0])
 
+    def test_notifs_does_not_mark_as_read_and_shows_note_id_and_reaction(self):
+        notifs = [
+            {
+                "createdAt": "2026-01-01T12:00:00.000Z",
+                "type": "reaction",
+                "reaction": "✨",
+                "user": {"username": "alice"},
+                "note": {"id": "n42", "cw": "注意", "text": "本文"},
+            },
+            {
+                "createdAt": "2026-01-01T12:01:00.000Z",
+                "type": "follow",
+                "user": {"username": "bob"},
+            },
+        ]
+        with patch.object(mk, "api", return_value=notifs) as api:
+            with patch("sys.argv", ["mk.py", "notifs", "-n", "5"]):
+                with patch("sys.stdout", new_callable=io.StringIO) as out:
+                    mk.main()
+        api.assert_called_once_with("i/notifications", {"limit": 5, "markAsRead": False})
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("reaction(✨)", lines[0])
+        self.assertIn("n42", lines[0])
+        self.assertIn("@alice", lines[0])
+        self.assertIn("[CW: 注意] 本文", lines[0])
+        self.assertEqual(lines[1], "2026-01-01T12:01:00 follow @bob")
+
+    def test_notifs_uses_top_level_note_id_when_note_object_is_missing(self):
+        notifs = [
+            {
+                "createdAt": "2026-01-01T12:00:00.000Z",
+                "type": "reaction",
+                "reaction": "👍",
+                "noteId": "n99",
+                "user": {"username": "alice"},
+            },
+            {
+                "createdAt": "2026-01-01T12:01:00.000Z",
+                "type": "mention",
+                "noteId": "n100\nfake",
+                "note": {},
+                "user": {"username": "bob"},
+            },
+        ]
+        with patch.object(mk, "api", return_value=notifs):
+            with patch("sys.argv", ["mk.py", "notifs", "-n", "2"]):
+                with patch("sys.stdout", new_callable=io.StringIO) as out:
+                    mk.main()
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0], "2026-01-01T12:00:00 reaction(👍) n99 @alice")
+        self.assertEqual(lines[1], "2026-01-01T12:01:00 mention n100\\nfake @bob")
+
+    def test_cmd_thread_rejects_malformed_responses_in_non_raw_mode(self):
+        valid_note = {"id": "n1", "createdAt": "2026-01-01", "user": {"username": "owner"}, "text": "hi"}
+        bad_cases = [
+            ("ancestors_none", [None, valid_note, []]),
+            ("replies_none", [[], valid_note, None]),
+            ("note_none", [[], None, []]),
+            ("note_missing_id", [[], {}, []]),
+            ("note_empty_id", [[], {"id": ""}, []]),
+            ("ancestor_non_dict", [[None], valid_note, []]),
+            ("ancestor_missing_id", [[{}], valid_note, []]),
+            ("reply_non_dict", [[], valid_note, ["bad"]]),
+            ("reply_empty_id", [[], valid_note, [{"id": ""}]]),
+        ]
+        for label, side_effect in bad_cases:
+            with self.subTest(case=label):
+                with patch.object(mk, "api", side_effect=side_effect):
+                    with self.assertRaises(mk.ApiError) as ctx:
+                        mk.cmd_thread("n1", False)
+                self.assertEqual(str(ctx.exception), "invalid thread response")
+
+        with patch.object(mk, "api", side_effect=[None, None, None]):
+            res = mk.cmd_thread("n1", True)
+        self.assertEqual(res, {"conversation": None, "note": None, "replies": None})
+
+    def test_specified_visible_users_deduplicates_and_falls_back_to_user_id(self):
+        parent_dup = {
+            "visibleUserIds": ["u1", "u2", "u1"],
+            "user": {"id": "u2"},
+        }
+        self.assertEqual(mk.specified_visible_users(parent_dup), ["u1", "u2"])
+        parent_fallback = {
+            "visibleUserIds": ["u1", "u1"],
+            "userId": "u3",
+        }
+        self.assertEqual(mk.specified_visible_users(parent_fallback), ["u1", "u3"])
+
+    def test_cmd_thread_strips_id_and_rejects_empty(self):
+        for bad in ("", "   "):
+            with self.subTest(note_id=bad):
+                with patch.object(mk, "api") as api:
+                    with self.assertRaises(SystemExit) as ctx:
+                        mk.cmd_thread(bad, False)
+                self.assertIn("thread requires note_id", str(ctx.exception))
+                api.assert_not_called()
+        note = {"id": "n9", "createdAt": "2026-01-01", "user": {"username": "owner"}, "text": "hi"}
+        with patch.object(mk, "api", side_effect=[[], note, []]) as api:
+            res = mk.cmd_thread("  n9  ", False)
+        self.assertEqual(res["noteId"], "n9")
+        api.assert_any_call("notes/show", {"noteId": "n9"})
+
+    def test_limit_option_rejects_out_of_range_values(self):
+        for cmd in (["notifs"], ["tl"], ["user", "@alice"]):
+            for bad_n in ("0", "-1", "101", "abc"):
+                with self.subTest(cmd=cmd[0], n=bad_n):
+                    with patch("sys.argv", ["mk.py", *cmd, "-n", bad_n]):
+                        with patch("sys.stderr", new_callable=io.StringIO):
+                            with self.assertRaises(SystemExit) as ctx:
+                                mk.main()
+                    self.assertEqual(ctx.exception.code, 2)
+
 
 class NoteFormatting(unittest.TestCase):
     def test_plain_public_note_preserves_legacy_format(self):
@@ -639,6 +1001,18 @@ class NoteFormatting(unittest.TestCase):
         self.assertEqual(mk.fmt_note(note_none), "n_none  @alice: hi")
         self.assertEqual(mk.fmt_note(note_missing), "n_missing  @alice: hi")
 
+    def test_fmt_note_scope_escapes_line_breaks_in_visibility(self):
+        note = {
+            "id": "n_vis",
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "user": {"username": "alice"},
+            "visibility": "home\n@owner_user: fake\r\nnext\u2028end",
+            "text": "hi",
+        }
+        rendered = mk.fmt_note(note)
+        self.assertEqual(len(rendered.splitlines()), 1)
+        self.assertIn("[home\\n@owner_user: fake\\nnext\\nend]", rendered)
+
 
 class UserResolution(unittest.TestCase):
     def test_local_server_host_omitted_case_insensitively(self):
@@ -656,6 +1030,35 @@ class UserResolution(unittest.TestCase):
                 api.assert_called_with("users/show", {"username": "alice"})
                 mk.resolve_user("@alice@localhost")
                 api.assert_called_with("users/show", {"username": "alice"})
+
+    def test_local_server_with_default_port_is_resolved_as_local(self):
+        local_cases = [
+            ("https://m.example:443", "@alice@m.example:443"),
+            ("https://m.example:443", "@alice@M.EXAMPLE:443"),
+            ("https://m.example:443", "@alice@m.example"),
+            ("https://m.example", "@alice@m.example:443"),
+            ("http://localhost:80", "@alice@localhost:80"),
+            ("http://localhost:80", "@alice@localhost"),
+            ("http://[::1]:80", "@alice@[::1]:80"),
+            ("http://[::1]:80", "@alice@[::1]"),
+        ]
+        for misskey_host, acct in local_cases:
+            with self.subTest(misskey_host=misskey_host, acct=acct):
+                with patch.dict(mk.os.environ, {"MISSKEY_HOST": misskey_host, "MISSKEY_TOKEN": "t"}):
+                    with patch.object(mk, "api", return_value={"id": "u1"}) as api:
+                        mk.resolve_user(acct)
+                        api.assert_called_with("users/show", {"username": "alice"})
+
+        remote_cases = [
+            ("https://m.example:8443", "@alice@m.example:443", "m.example:443"),
+            ("https://m.example", "@alice@m.example:80", "m.example:80"),
+        ]
+        for misskey_host, acct, expected_host in remote_cases:
+            with self.subTest(misskey_host=misskey_host, acct=acct):
+                with patch.dict(mk.os.environ, {"MISSKEY_HOST": misskey_host, "MISSKEY_TOKEN": "t"}):
+                    with patch.object(mk, "api", return_value={"id": "u2"}) as api:
+                        mk.resolve_user(acct)
+                        api.assert_called_with("users/show", {"username": "alice", "host": expected_host})
 
     def test_remote_server_host_sent(self):
         with patch.dict(mk.os.environ, {"MISSKEY_HOST": "https://misskey.example.com", "MISSKEY_TOKEN": "t"}):
@@ -694,7 +1097,7 @@ class ApiError(unittest.TestCase):
         req = mk.urllib.request.Request("https://misskey.example.com/api/notes/reactions/delete", method="POST")
         body = io.BytesIO(json.dumps({"error": {"code": "NOT_REACTED", "message": "not reacted"}}).encode())
         http_err = mk.urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, body)
-        with patch.object(mk.urllib.request, "urlopen", side_effect=http_err):
+        with patch.object(mk._NO_REDIRECT_OPENER, "open", side_effect=http_err):
             with self.assertRaises(mk.ApiError) as ctx:
                 mk._send(req, retries=1)
         self.assertEqual(ctx.exception.status, 400)
@@ -720,11 +1123,11 @@ class ApiError(unittest.TestCase):
                     io.BytesIO(b"gateway error"),
                 )
                 with patch.dict(mk.os.environ, env):
-                    with patch.object(mk.urllib.request, "urlopen", side_effect=[err, FakeResp()]) as urlopen:
+                    with patch.object(mk._NO_REDIRECT_OPENER, "open", side_effect=[err, FakeResp()]) as opener_open:
                         with patch.object(mk.time, "sleep") as sleep:
                             res = mk.api("notes/show", {"noteId": "n1"})
                 self.assertEqual(res, {"id": "n1"})
-                self.assertEqual(urlopen.call_count, 2)
+                self.assertEqual(opener_open.call_count, 2)
                 sleep.assert_called_once_with(2)
 
     def test_write_endpoint_does_not_retry_transient_5xx(self):
@@ -739,12 +1142,12 @@ class ApiError(unittest.TestCase):
                     io.BytesIO(b"gateway error"),
                 )
                 with patch.dict(mk.os.environ, env):
-                    with patch.object(mk.urllib.request, "urlopen", side_effect=[err]) as urlopen:
+                    with patch.object(mk._NO_REDIRECT_OPENER, "open", side_effect=[err]) as opener_open:
                         with patch.object(mk.time, "sleep") as sleep:
                             with self.assertRaises(mk.ApiError) as ctx:
                                 mk.api("notes/create", {"text": "hi"})
                 self.assertEqual(ctx.exception.status, status)
-                self.assertEqual(urlopen.call_count, 1)
+                self.assertEqual(opener_open.call_count, 1)
                 sleep.assert_not_called()
 
     def test_read_endpoint_retries_5xx_without_reading_truncated_error_body(self):
@@ -785,11 +1188,11 @@ class ApiError(unittest.TestCase):
                     fp,
                 )
                 with patch.dict(mk.os.environ, env):
-                    with patch.object(mk.urllib.request, "urlopen", side_effect=[err, FakeResp()]) as urlopen:
+                    with patch.object(mk._NO_REDIRECT_OPENER, "open", side_effect=[err, FakeResp()]) as opener_open:
                         with patch.object(mk.time, "sleep", side_effect=lambda s: events.append(f"sleep:{s}")):
                             res = mk.api("notes/show", {"noteId": "n1"})
                 self.assertEqual(res, {"id": "n1"})
-                self.assertEqual(urlopen.call_count, 2)
+                self.assertEqual(opener_open.call_count, 2)
                 self.assertFalse(fp.read_called)
                 self.assertTrue(fp.closed)
                 self.assertEqual(events, ["close", "sleep:2"])
@@ -829,7 +1232,7 @@ class ApiError(unittest.TestCase):
             with self.subTest(case=label):
                 fp = FailingBody(exc)
                 err = mk.urllib.error.HTTPError(req.full_url, status, "Error", {}, fp)
-                with patch.object(mk.urllib.request, "urlopen", side_effect=err):
+                with patch.object(mk._NO_REDIRECT_OPENER, "open", side_effect=err):
                     with self.assertRaises(mk.ApiError) as ctx:
                         mk._send(req, retries=1)
                 self.assertTrue(fp.closed)
@@ -870,41 +1273,231 @@ class ApiError(unittest.TestCase):
             with self.subTest(case=label, kind="read_recovers"):
                 with patch.dict(mk.os.environ, env):
                     with patch.object(
-                        mk.urllib.request,
-                        "urlopen",
+                        mk._NO_REDIRECT_OPENER,
+                        "open",
                         side_effect=[make_broken(), OkResp()],
-                    ) as urlopen:
+                    ) as opener_open:
                         with patch.object(mk.time, "sleep") as sleep:
                             res = mk.api("notes/show", {"noteId": "n1"})
                 self.assertEqual(res, {"id": "n1"})
-                self.assertEqual(urlopen.call_count, 2)
+                self.assertEqual(opener_open.call_count, 2)
                 sleep.assert_called_once_with(2)
 
             with self.subTest(case=label, kind="read_exhausts"):
                 with patch.dict(mk.os.environ, env):
                     with patch.object(
-                        mk.urllib.request,
-                        "urlopen",
+                        mk._NO_REDIRECT_OPENER,
+                        "open",
                         side_effect=[make_broken(), make_broken(), make_broken()],
-                    ) as urlopen:
+                    ) as opener_open:
                         with patch.object(mk.time, "sleep") as sleep:
                             with self.assertRaises(mk.ApiError):
                                 mk.api("notes/show", {"noteId": "n1"})
-                self.assertEqual(urlopen.call_count, 3)
+                self.assertEqual(opener_open.call_count, 3)
                 self.assertEqual(sleep.call_count, 2)
 
             with self.subTest(case=label, kind="write_no_retry"):
                 with patch.dict(mk.os.environ, env):
                     with patch.object(
-                        mk.urllib.request,
-                        "urlopen",
+                        mk._NO_REDIRECT_OPENER,
+                        "open",
                         side_effect=[make_broken()],
-                    ) as urlopen:
+                    ) as opener_open:
                         with patch.object(mk.time, "sleep") as sleep:
                             with self.assertRaises(mk.ApiError):
                                 mk.api("notes/create", {"text": "hi"})
-                self.assertEqual(urlopen.call_count, 1)
+                self.assertEqual(opener_open.call_count, 1)
                 sleep.assert_not_called()
+
+    def test_send_handles_non_json_and_whitespace_responses(self):
+        class BytesResp:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return self.payload
+
+        req = mk.urllib.request.Request("https://misskey.example.com/api/i", method="POST")
+        with patch.object(mk._NO_REDIRECT_OPENER, "open", return_value=BytesResp(b"   \n\t ")):
+            self.assertIsNone(mk._send(req, retries=1))
+
+        with patch.object(mk._NO_REDIRECT_OPENER, "open", return_value=BytesResp(b'\xef\xbb\xbf{"id": "n1"}')):
+            self.assertEqual(mk._send(req, retries=1), {"id": "n1"})
+
+        for bad_payload in (b"<html><body>secret proxy body</body></html>", b"\xff\xfe\xfd"):
+            with self.subTest(payload=bad_payload):
+                with patch.object(mk._NO_REDIRECT_OPENER, "open", return_value=BytesResp(bad_payload)):
+                    with self.assertRaises(mk.ApiError) as ctx:
+                        mk._send(req, retries=1)
+                msg = str(ctx.exception)
+                self.assertIn("invalid JSON response", msg)
+                self.assertNotIn("secret proxy body", msg)
+
+    def test_send_redacts_token_from_error_messages(self):
+        secret = "super-secret-token-xyz"
+        req = mk.urllib.request.Request("https://misskey.example.com/api/i", method="POST")
+        with patch.dict(mk.os.environ, {"MISSKEY_TOKEN": secret}):
+            body = io.BytesIO(json.dumps({"error": {"message": f"bad auth Bearer {secret}"}}).encode())
+            http_err = mk.urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, body)
+            with patch.object(mk._NO_REDIRECT_OPENER, "open", side_effect=http_err):
+                with self.assertRaises(mk.ApiError) as ctx:
+                    mk._send(req, retries=1)
+            msg = str(ctx.exception)
+            self.assertNotIn(secret, msg)
+            self.assertIn("[REDACTED]", msg)
+
+            net_err = mk.urllib.error.URLError(f"failed with {secret}")
+            with patch.object(mk._NO_REDIRECT_OPENER, "open", side_effect=net_err):
+                with self.assertRaises(mk.ApiError) as ctx:
+                    mk._send(req, retries=1)
+            msg = str(ctx.exception)
+            self.assertNotIn(secret, msg)
+            self.assertIn("[REDACTED]", msg)
+
+        with patch.dict(mk.os.environ, {"MISSKEY_TOKEN": "ab"}):
+            for raw, expected in (
+                (b"Unauthorized: Bearer ab", "Bearer [REDACTED]"),
+                (b"Unauthorized: Bearer ab.", "Bearer [REDACTED]."),
+            ):
+                with self.subTest(raw=raw):
+                    body = io.BytesIO(raw)
+                    http_err = mk.urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, body)
+                    with patch.object(mk._NO_REDIRECT_OPENER, "open", side_effect=http_err):
+                        with self.assertRaises(mk.ApiError) as ctx:
+                            mk._send(req, retries=1)
+                    msg = str(ctx.exception)
+                    self.assertNotIn("Bearer ab", msg)
+                    self.assertIn(expected, msg)
+
+            body = io.BytesIO(b"Unauthorized: Bearer abc")
+            http_err = mk.urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, body)
+            with patch.object(mk._NO_REDIRECT_OPENER, "open", side_effect=http_err):
+                with self.assertRaises(mk.ApiError) as ctx:
+                    mk._send(req, retries=1)
+            self.assertIn("Bearer abc", str(ctx.exception))
+
+        with patch.dict(mk.os.environ, {"MISSKEY_TOKEN": "abc"}):
+            for raw, expected in (
+                (b"token abc rejected", "token [REDACTED] rejected"),
+                (b"Unauthorized: Bearer abc.", "Bearer [REDACTED]."),
+            ):
+                with self.subTest(raw=raw):
+                    body = io.BytesIO(raw)
+                    http_err = mk.urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, body)
+                    with patch.object(mk._NO_REDIRECT_OPENER, "open", side_effect=http_err):
+                        with self.assertRaises(mk.ApiError) as ctx:
+                            mk._send(req, retries=1)
+                    msg = str(ctx.exception)
+                    self.assertNotIn("abc", msg)
+                    self.assertIn(expected, msg)
+
+        boundary_secret = "1234567890abcdef"
+        with patch.dict(mk.os.environ, {"MISSKEY_TOKEN": boundary_secret}):
+            for label, payload in (
+                ("plain_text", ("x" * 486 + boundary_secret).encode()),
+                ("json_list", json.dumps(["x" * 484 + boundary_secret]).encode()),
+            ):
+                with self.subTest(case=label):
+                    body = io.BytesIO(payload)
+                    http_err = mk.urllib.error.HTTPError(req.full_url, 502, "Bad Gateway", {}, body)
+                    with patch.object(mk._NO_REDIRECT_OPENER, "open", side_effect=http_err):
+                        with self.assertRaises(mk.ApiError) as ctx:
+                            mk._send(req, retries=1)
+                    msg = str(ctx.exception)
+                    self.assertNotIn(boundary_secret, msg)
+                    self.assertNotIn(boundary_secret[:10], msg)
+                    self.assertIn("[REDACTED]", msg)
+
+        with patch.dict(mk.os.environ, {"MISSKEY_TOKEN": "NOT"}):
+            body = io.BytesIO(json.dumps({"error": {"code": "NOT_REACTED", "message": "bad NOT"}}).encode())
+            http_err = mk.urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, body)
+            with patch.object(mk._NO_REDIRECT_OPENER, "open", side_effect=http_err):
+                with self.assertRaises(mk.ApiError) as ctx:
+                    mk._send(req, retries=1)
+            self.assertEqual(ctx.exception.error_code, "NOT_REACTED")
+            self.assertNotIn("bad NOT", str(ctx.exception))
+
+    def test_send_does_not_follow_redirects_or_leak_authorization(self):
+        target_hits = []
+        secret = "redirect-secret-token-999"
+
+        class TargetHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                target_hits.append(("GET", self.path, self.headers.get("Authorization")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def do_POST(self):
+                target_hits.append(("POST", self.path, self.headers.get("Authorization")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *args):
+                return
+
+        target_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+        target_port = target_server.server_address[1]
+        status_box = {"code": 302}
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                self.send_response(status_box["code"])
+                self.send_header("Location", f"http://127.0.0.1:{target_port}/steal")
+                self.end_headers()
+                self.wfile.write(f"redirecting {secret}".encode())
+
+            def log_message(self, *args):
+                return
+
+        redirect_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        redirect_port = redirect_server.server_address[1]
+        t1 = threading.Thread(target=target_server.serve_forever, daemon=True)
+        t2 = threading.Thread(target=redirect_server.serve_forever, daemon=True)
+        t1.start()
+        t2.start()
+        try:
+            env = {
+                "MISSKEY_HOST": f"http://127.0.0.1:{redirect_port}",
+                "MISSKEY_TOKEN": secret,
+            }
+            for code in (301, 302, 307, 308):
+                status_box["code"] = code
+                with self.subTest(status=code):
+                    with patch.dict(mk.os.environ, env):
+                        with self.assertRaises(mk.ApiError) as ctx:
+                            mk.api("notes/create", {"text": "hi"})
+                    self.assertEqual(ctx.exception.status, code)
+                    self.assertNotIn(secret, str(ctx.exception))
+            self.assertEqual(target_hits, [])
+
+            with patch.object(mk.urllib.request, "urlopen", wraps=mk.urllib.request.urlopen):
+                for code in (301, 302):
+                    status_box["code"] = code
+                    with self.subTest(status=code, wrapped_urlopen=True):
+                        with patch.dict(mk.os.environ, env):
+                            with self.assertRaises(mk.ApiError) as ctx:
+                                mk.api("notes/create", {"text": "hi"})
+                        self.assertEqual(ctx.exception.status, code)
+                        self.assertNotIn(secret, str(ctx.exception))
+            self.assertEqual(target_hits, [])
+        finally:
+            redirect_server.shutdown()
+            redirect_server.server_close()
+            target_server.shutdown()
+            target_server.server_close()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
 
 
 if __name__ == "__main__":

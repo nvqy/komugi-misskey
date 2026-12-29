@@ -32,19 +32,19 @@ npx wrangler deploy
 
 | 名前 | 説明 |
 |------|------|
-| `GROKBOT_WEBHOOK_URL` | Grok Bot Webhook Routine の URL |
+| `GROKBOT_WEBHOOK_URL` | Grok Bot Webhook Routine の URL（本番は `https://` 必須、ループバックのみ `http://` 可） |
 | `GROKBOT_WEBHOOK_SECRET` | Routine の Bearer シークレット |
 | `MISSKEY_HOOK_SECRET` | Misskey Webhook シークレット |
-| `MISSKEY_HOST` | `https://misskey.example.com`。スキーム省略時の `https://` 補完・大小文字・末尾の `/` 1つだけをオリジン形式（スキーム + ホスト [+ ポート]）に正規化し、パス・クエリ・フラグメント・認証情報を含む値はエラー |
+| `MISSKEY_HOST` | `https://misskey.example.com`。本番は `https://` 必須（ループバックのみ `http://` 可）。スキーム省略時の `https://` 補完・大小文字・デフォルトポート省略・末尾の `/` 1つだけをオリジン形式（スキーム + ホスト [+ ポート]）に正規化し、パス・クエリ・フラグメント・認証情報を含む値はエラー（Worker は未設定時に `MISSKEY_ORIGIN` へフォールバック） |
 | `MISSKEY_OWNER_USER_ID` | オーナーのユーザー ID（デフォルトでこの人だけ起動） |
 | `MISSKEY_OWNER_USERNAME` | （任意）ID 未設定時のみ、ローカルユーザー名でオーナー判定 |
 | `MISSKEY_BOT_USER_ID` | ボットのユーザー ID（二重 Webhook 抑制・自己除外に推奨） |
-| `MISSKEY_BOT_USERNAME` | ローカル `@komugi` 等（ID 未設定時のフォールバック） |
+| `MISSKEY_BOT_USERNAME` | ローカル `komugi` 等（`@` なし、ID 未設定時のフォールバック） |
 | `ALLOW_DM` | `"true"` でない限り `visibility: specified` の Webhook を無視 |
 | `ALLOW_MUTUAL_FOLLOWS` | `"true"` で相互フォローのみ追加許可（オフ推奨） |
 | `ENABLE_ACK_REACTION` | `"true"` で受信ノートに 👀（要 `MISSKEY_TOKEN`） |
 
-`wrangler.toml` の KV バインディング `RATE_LIMIT` を有効化すると、相互フォローの日次上限（10件/ユーザー/JST日）と、同一 `noteId` の 5 分間の重複配信抑制が有効になります。同一 Worker isolate 内で同じ `noteId` が同時に届いた場合は、メモリ上の `inFlightNotes` で重複配信を除外します。複数配信をまたぐ転送後 5 分間の重複配信抑制は、送信者認可の後に `RATE_LIMIT` KV で適用します。相互フォローの日次上限は転送前に `RATE_LIMIT` KV で枠を確保し、転送先が失敗したときに返却します。異常終了で返却されなかった枠や重複配信抑制の記録は TTL（日次上限は 24 時間、重複配信抑制は 5 分）で失効します。Cloudflare KV にはアトミックな Compare-And-Swap がなく結果整合性で動作するため、KV ベースの日次上限と 5 分間の重複配信抑制はベストエフォートになります。相互フォローの日次上限では、この KV 制御に加えて Worker isolate メモリ上の `attemptId` 追跡も併用します。
+`wrangler.toml` の KV バインディング `RATE_LIMIT` を有効化すると、相互フォローの日次上限（10件/ユーザー/JST日）と、同一 `noteId` の 5 分間の重複配信抑制が有効になります。同一 Worker isolate 内で同じ `noteId` が同時に届いた場合は、メモリ上の `inFlightNotes` で重複配信を除外します。複数配信をまたぐ重複配信抑制は、送信者認可の後に `RATE_LIMIT` KV で転送前に `claimNote` のロックを確保し、転送成功後に 5 分間の `seen-note` を記録して適用します。相互フォローの日次上限は転送前に `RATE_LIMIT` KV で枠を確保し、転送先が失敗したときに返却します。転送前の日次枠確保でストレージ障害が起きた場合は HTTP 503 を返し、Misskey の再送を生かします（転送成功後の確定書き込み失敗時は二重投稿を防ぐため成功応答を維持します）。異常終了で返却されなかった枠や重複配信抑制の記録は TTL（日次上限は 24 時間、重複配信抑制は 5 分）で失効します。Cloudflare KV にはアトミックな Compare-And-Swap がなく結果整合性で動作するため、KV ベースの日次上限と 5 分間の重複配信抑制はベストエフォートになります。相互フォローの日次上限では、この KV 制御に加えて Worker isolate メモリ上の `attemptId` 追跡も併用します。Relay から Grok Bot への上流転送タイムアウトは Misskey の 5 秒 Webhook 期限内に収めています。
 
 ## 3. Grok Bot Webhook Routine
 
@@ -68,8 +68,8 @@ Relay が転送する Webhook ペイロードには `isOwner`（`true` / `false`
 
 オプトインフラグ（いずれも既定では `cli/mk.py` が拒否します。通常は設定しません）:
 
-- `ALLOW_DM=true`: `visibility: specified`（DM）への投稿・返信を許可
-- `ALLOW_FOLLOW=true`: `follow` / `unfollow` コマンドの実行を許可
+- `ALLOW_DM=true`: `visibility: specified`（DM）への返信を許可（CLI に単独 DM の宛先指定オプションはありません）
+- `ALLOW_FOLLOW=true`: `follow` / `unfollow` コマンドの実行を許可（実行には Misskey アクセストークン側の `write:following` 権限も別途必要です）
 
 動作確認:
 
