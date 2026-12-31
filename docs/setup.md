@@ -42,6 +42,7 @@ npx wrangler deploy
 | `MISSKEY_BOT_USERNAME` | ローカル `komugi` 等（`@` なし、ID 未設定時のフォールバック） |
 | `ALLOW_DM` | `"true"` でない限り `visibility: specified` の Webhook を無視 |
 | `ALLOW_MUTUAL_FOLLOWS` | `"true"` で相互フォローのみ追加許可（オフ推奨） |
+| `ALLOW_NON_MUTUAL_MENTIONS` | `"true"` のとき、相互フォロー以外でも `public` / `home` の mention・reply を転送（ペイロード `actorRelation: other`）。**変数が無いときは false** |
 | `ENABLE_ACK_REACTION` | `"true"` で受信ノートに 👀（要 `MISSKEY_TOKEN`） |
 
 `wrangler.toml` の KV バインディング `RATE_LIMIT` を有効化すると、相互フォローの日次上限（10件/ユーザー/JST日）と、同一 `noteId` の 5 分間の重複配信抑制が有効になります。同一 Worker isolate 内で同じ `noteId` が同時に届いた場合は、メモリ上の `inFlightNotes` で重複配信を除外します。複数配信をまたぐ重複配信抑制は、送信者認可の後に `RATE_LIMIT` KV で転送前に `claimNote` のロックを確保し、転送成功後に 5 分間の `seen-note` を記録して適用します。相互フォローの日次上限は転送前に `RATE_LIMIT` KV で枠を確保し、転送先が失敗したときに返却します。転送前の日次枠確保でストレージ障害が起きた場合は HTTP 503 を返し、Misskey の再送を生かします（転送成功後の確定書き込み失敗時は二重投稿を防ぐため成功応答を維持します）。異常終了で返却されなかった枠や重複配信抑制の記録は TTL（日次上限は 24 時間、重複配信抑制は 5 分）で失効します。Cloudflare KV にはアトミックな Compare-And-Swap がなく結果整合性で動作するため、KV ベースの日次上限と 5 分間の重複配信抑制はベストエフォートになります。相互フォローの日次上限では、この KV 制御に加えて Worker isolate メモリ上の `attemptId` 追跡も併用します。Relay から Grok Bot への上流転送タイムアウトは Misskey の 5 秒 Webhook 期限内に収めています。
@@ -50,7 +51,7 @@ npx wrangler deploy
 
 1. Grok Bot で **Routine → Webhook** を作成し、URL と Bearer トークンを発行。
 2. `relay/wrangler.toml` の `GROKBOT_WEBHOOK_URL` に Routine URL を設定。
-3. `routine/webhook-prompt.md` の本文を Routine プロンプトに貼り付け。
+3. `routine/webhook-prompt.md` の本文を Routine プロンプトに貼り付け（Routine 起動時に `social/persona.md` を読むようプロンプトに含まれています）。
 4. リポジトリをボットの作業環境にクローン（または依存パスを設定）。
 
 既存の環境を更新する場合は、更新した Worker（`relay/`）と `cli/mk.py` を先にデプロイしてから、`routine/webhook-prompt.md` を `isOwner: true` 必須版へ切り替えてください。
@@ -64,7 +65,9 @@ Grok Bot の環境シークレットに設定:
 | `MISSKEY_HOST` | `https://misskey.example.com` |
 | `MISSKEY_TOKEN` | （ボット API トークン） |
 
-Relay が転送する Webhook ペイロードには `isOwner`（`true` / `false`）が含まれます。参照用に `MISSKEY_OWNER_USER_ID` を Vault へ残しても構いませんが、`cli/mk.py` が参照する環境変数は `MISSKEY_HOST`、`MISSKEY_TOKEN`、`ALLOW_DM`、`ALLOW_FOLLOW` のみです。
+Relay が転送する Webhook ペイロードには `isOwner`（後方互換）と **`actorRelation`**（`owner` / `mutual` / `other`）が含まれます。参照用に `MISSKEY_OWNER_USER_ID` を Vault へ残しても構いませんが、`cli/mk.py` が参照する環境変数は `MISSKEY_HOST`、`MISSKEY_TOKEN`、`ALLOW_DM`、`ALLOW_FOLLOW` のみです。
+
+`ALLOW_NON_MUTUAL_MENTIONS=true` のとき、一般ユーザー向け転送は isolate 内メモリで **60 秒あたり 5 回/ユーザー** に制限されます（KV バインド不要。複数 Worker isolate 間では共有されずベストエフォートです）。
 
 オプトインフラグ（いずれも既定では `cli/mk.py` が拒否します。通常は設定しません）:
 
@@ -84,4 +87,4 @@ python3 cli/mk.py tl -n 5
 2. Worker ログで Grok Bot への転送を確認。
 3. Grok Bot が Routine で起動し、返信またはリアクションされることを確認。
 
-`ALLOW_MUTUAL_FOLLOWS=false`（既定）ではオーナー以外からのメンションが HTTP 200 `{ "ok": true, "ignored": true, "reason": "not-owner" }`、`ALLOW_MUTUAL_FOLLOWS=true` ではオーナー・相互フォロー以外からのメンションが HTTP 200 `{ "ok": true, "ignored": true, "reason": "not-mutual" }` となり、Misskey は再送しません。
+`ALLOW_MUTUAL_FOLLOWS=false` かつ `ALLOW_NON_MUTUAL_MENTIONS` 未設定/false（既定）ではオーナー以外からのメンションが HTTP 200 `{ "ok": true, "ignored": true, "reason": "not-owner" }`。`ALLOW_MUTUAL_FOLLOWS=true` かつ相互でない場合は `{ "reason": "not-mutual" }`（`ALLOW_NON_MUTUAL_MENTIONS=true` かつ `public`/`home` の mention/reply なら転送）。短時間制限超過時は `{ "reason": "rate-limited" }`。いずれも Misskey は再送しません。

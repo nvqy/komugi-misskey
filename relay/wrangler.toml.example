@@ -16,6 +16,8 @@ MISSKEY_OWNER_USER_ID = "owner_user_id"
 MISSKEY_BOT_USER_ID = "bot_user_id"
 MISSKEY_BOT_USERNAME = "komugi"
 ALLOW_MUTUAL_FOLLOWS = "false"
+# 相互フォロー以外の public/home への mention・reply を転送（Routine では返信のみ。未設定時は false 扱い）
+ALLOW_NON_MUTUAL_MENTIONS = "true"
 ENABLE_ACK_REACTION = "false"
 
 # Wrangler secrets（コミットしない）:

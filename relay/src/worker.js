@@ -5,6 +5,9 @@ const HOOK_TYPES = new Set(["mention", "reply", "renote", "quote"]);
 const NOTE_HOOK_TYPES = new Set(["mention", "reply", "quote"]);
 const MAX_HOOK_BODY_BYTES = 64 * 1024;
 const DAILY_LIMIT = 10;
+/** 相互フォロー以外（actorRelation=other）の短時間レート制限（isolate 内メモリのみ；KV は使わない） */
+const OTHER_BURST_WINDOW_MS = 60_000;
+const OTHER_BURST_MAX = 5;
 const RATE_PREFIX = "daily-rate:";
 const QUOTA_BASE_PREFIX = "quota-base:";
 const QUOTA_CLAIM_PREFIX = "quota-claim:";
@@ -43,6 +46,7 @@ const inFlightNotes = new Set();
 const abandonedNoteClaims = new Map();
 const inFlightQuotaClaims = new Map();
 const isolateQuotaLedgers = new Map();
+const otherBurstWindows = new Map();
 
 function safeDecodeUriComponent(text) {
   try {
@@ -385,6 +389,7 @@ export function config(env) {
     ownerUserId: hasOwnerId ? ownerUserId : "",
     ownerUsername: hasOwnerId ? "" : ownerUsername,
     allowMutual: env.ALLOW_MUTUAL_FOLLOWS === "true",
+    allowNonMutualMentions: env.ALLOW_NON_MUTUAL_MENTIONS === "true",
     allowDm: env.ALLOW_DM === "true",
     misskeyToken,
     enableAck: env.ENABLE_ACK_REACTION === "true",
@@ -491,6 +496,7 @@ export function normalizeNoteEvent(payload, misskeyOrigin, options = {}) {
     username: user.username ?? null,
     host: user.host ?? null,
     isOwner: options.isOwner === true,
+    actorRelation: options.actorRelation ?? (options.isOwner === true ? "owner" : "mutual"),
     visibility: note.visibility ?? null,
     localOnly: note.localOnly === true,
     text: note.text ?? null,
@@ -1472,18 +1478,41 @@ async function maybeAck(cfg, noteId, ctx) {
   ctx.waitUntil(work);
 }
 
-async function checkActorPermission(user, cfg) {
-  if (isOwner(user, cfg)) return { allowed: true, isOwner: true };
+export function isPublicOrHomeVisibility(note) {
+  const v = note?.visibility;
+  return v === "public" || v === "home";
+}
 
-  if (!cfg.allowMutual) {
-    return { allowed: false, reason: "not-owner" };
+export function isNonMutualMentionEligible(payload, note) {
+  if (payload?.type !== "mention" && payload?.type !== "reply") return false;
+  return isPublicOrHomeVisibility(note);
+}
+
+export function consumeOtherBurstSlot(userId, now = Date.now()) {
+  if (typeof userId !== "string" || !userId) {
+    return { ok: false, reason: "rate-limited" };
   }
+  let entry = otherBurstWindows.get(userId);
+  if (!entry || now - entry.start >= OTHER_BURST_WINDOW_MS) {
+    entry = { start: now, count: 0 };
+    otherBurstWindows.set(userId, entry);
+  }
+  if (entry.count >= OTHER_BURST_MAX) {
+    return { ok: false, reason: "rate-limited" };
+  }
+  entry.count += 1;
+  return { ok: true };
+}
 
+export function resetOtherBurstWindowsForTests() {
+  otherBurstWindows.clear();
+}
+
+async function fetchMutualRelation(user, cfg) {
   if (!cfg.misskeyToken) {
     console.warn(JSON.stringify({ error: "mutual-mode-missing-token" }));
-    return { allowed: false, reason: "mutual-mode-missing-token" };
+    return { ok: false, reason: "mutual-mode-missing-token" };
   }
-
   let relation;
   try {
     relation = await misskeyApi(
@@ -1501,21 +1530,57 @@ async function checkActorPermission(user, cfg) {
         detail: sanitizeErrorDetail(e, cfgSecrets(cfg)),
       }),
     );
-    return { allowed: false, reason: "relation-unavailable", status: 503 };
+    return { ok: false, reason: "relation-unavailable", status: 503 };
   }
-
-  if (relation?.isFollowing !== true || relation?.isFollowed !== true) {
-    return { allowed: false, reason: "not-mutual" };
+  if (relation?.isFollowing === true && relation?.isFollowed === true) {
+    return { ok: true, mutual: true };
   }
-
-  return { allowed: true, isOwner: false };
+  return { ok: true, mutual: false };
 }
 
-export async function authorizeActor(user, cfg, now = Date.now()) {
-  const perm = await checkActorPermission(user, cfg);
+export async function checkActorPermission(user, cfg, context = {}) {
+  const { payload, note } = context;
+  if (isOwner(user, cfg)) {
+    return { allowed: true, isOwner: true, actorRelation: "owner" };
+  }
+
+  if (cfg.allowMutual) {
+    const relation = await fetchMutualRelation(user, cfg);
+    if (!relation.ok) return relation;
+    if (relation.mutual) {
+      return { allowed: true, isOwner: false, actorRelation: "mutual" };
+    }
+  }
+
+  if (
+    cfg.allowNonMutualMentions &&
+    payload &&
+    note &&
+    isNonMutualMentionEligible(payload, note)
+  ) {
+    return { allowed: true, isOwner: false, actorRelation: "other" };
+  }
+
+  if (cfg.allowMutual) {
+    return { allowed: false, reason: "not-mutual" };
+  }
+  return { allowed: false, reason: "not-owner" };
+}
+
+export async function authorizeActor(user, cfg, now = Date.now(), context = {}) {
+  const perm = await checkActorPermission(user, cfg, context);
   if (!perm.allowed) return perm;
 
-  if (perm.isOwner || !cfg.rateLimit) {
+  if (perm.actorRelation === "owner") {
+    return { allowed: true, reservation: null };
+  }
+  if (perm.actorRelation === "other") {
+    const burst = consumeOtherBurstSlot(user.id, now);
+    if (!burst.ok) return { allowed: false, reason: "rate-limited" };
+    return { allowed: true, reservation: null };
+  }
+
+  if (!cfg.rateLimit) {
     return { allowed: true, reservation: null };
   }
 
@@ -1575,7 +1640,7 @@ export async function processNoteEvent(cfg, payload, ctx, startedAt = Date.now()
   let reservation = null;
   let commit = false;
   try {
-    const perm = await checkActorPermission(user, cfg);
+    const perm = await checkActorPermission(user, cfg, { payload, note });
     if (!perm.allowed) {
       if (perm.status === 503) {
         return new Response("relation check unavailable", { status: 503 });
@@ -1583,8 +1648,15 @@ export async function processNoteEvent(cfg, payload, ctx, startedAt = Date.now()
       return ignored(perm.reason);
     }
 
-    const quotaNow = !perm.isOwner && cfg.rateLimit ? Date.now() : 0;
-    const quotaKey = !perm.isOwner && cfg.rateLimit ? dailyRateKey(user.id, quotaNow) : null;
+    if (perm.actorRelation === "other") {
+      const burst = consumeOtherBurstSlot(user.id, Date.now());
+      if (!burst.ok) {
+        return ignored("rate-limited");
+      }
+    }
+
+    const quotaNow = perm.actorRelation === "mutual" && cfg.rateLimit ? Date.now() : 0;
+    const quotaKey = perm.actorRelation === "mutual" && cfg.rateLimit ? dailyRateKey(user.id, quotaNow) : null;
 
     if (quotaKey) {
       let quotaState;
@@ -1643,7 +1715,10 @@ export async function processNoteEvent(cfg, payload, ctx, startedAt = Date.now()
     }
 
     if (!res) {
-      const normalized = normalizeNoteEvent(payload, cfg.misskey, { isOwner: perm.isOwner });
+      const normalized = normalizeNoteEvent(payload, cfg.misskey, {
+        isOwner: perm.isOwner,
+        actorRelation: perm.actorRelation,
+      });
       const nowBeforeForward = Date.now();
       const remainingMs = Math.min(
         WEBHOOK_DEADLINE_MS - Math.max(0, nowBeforeForward - startedAt),
