@@ -7,12 +7,16 @@ import worker, {
   isBotOrSelf,
   isBotAccount,
   authorizeActor,
+  checkActorPermission,
   processNoteEvent,
   dailyRateKey,
   hasDailySlot,
   takeDailySlot,
   isNoteHook,
   isDuplicateMentionEvent,
+  isNonMutualMentionEligible,
+  consumeOtherBurstSlot,
+  resetOtherBurstWindowsForTests,
   config,
 } from "../src/worker.js";
 
@@ -78,6 +82,7 @@ function throttledKv(getNow) {
 }
 
 beforeEach(() => {
+  resetOtherBurstWindowsForTests();
   calls = [];
   grokStatus = 200;
   globalThis.fetch = async (url, init) => {
@@ -154,6 +159,7 @@ test("normalizeNoteEvent maps fields", () => {
     username: "owner_user",
     host: null,
     isOwner: false,
+    actorRelation: "mutual",
     visibility: "public",
     localOnly: false,
     text: "hi",
@@ -205,6 +211,7 @@ test("normalizeNoteEvent maps quote renote, localOnly, fileCount, and hasPoll", 
     username: "owner_user",
     host: null,
     isOwner: false,
+    actorRelation: "mutual",
     visibility: "followers",
     localOnly: true,
     text: "quoting this",
@@ -306,6 +313,7 @@ test("owner mention forwards normalized payload with bearer auth", async () => {
   assert.equal(body.noteId, "n1");
   assert.equal(body.userId, "owner-id");
   assert.equal(body.isOwner, true);
+  assert.equal(body.actorRelation, "owner");
 });
 
 test("forwards isOwner, files metadata, and poll details", async () => {
@@ -330,6 +338,7 @@ test("forwards isOwner, files metadata, and poll details", async () => {
   assert.equal(ownerRes.status, 200);
   const ownerBody = JSON.parse(calls.at(-1).init.body);
   assert.equal(ownerBody.isOwner, true);
+  assert.equal(ownerBody.actorRelation, "owner");
   assert.deepEqual(ownerBody.files, [
     { name: "cat.png", type: "image/png", comment: "sleeping cat", isSensitive: true },
   ]);
@@ -339,6 +348,7 @@ test("forwards isOwner, files metadata, and poll details", async () => {
   assert.equal(mutualRes.status, 200);
   const mutualBody = JSON.parse(calls.at(-1).init.body);
   assert.equal(mutualBody.isOwner, false);
+  assert.equal(mutualBody.actorRelation, "mutual");
   assert.deepEqual(mutualBody.files, [
     { name: "cat.png", type: "image/png", comment: "sleeping cat", isSensitive: true },
   ]);
@@ -3842,4 +3852,75 @@ test("claimNote detects active upper slots 16, 17, and 32 when lower slots have 
   assert.equal(exhausted32.has("note-claim:n-exhausted-32:1"), false);
   assert.equal(exhausted32.get("note-claim:n-exhausted-32:32"), "old-32");
   assert.equal(exhausted32.has("note-claim:n-exhausted-32:33"), false);
+});
+
+test("isNonMutualMentionEligible allows public/home mention and reply only", () => {
+  const notePublic = { visibility: "public" };
+  assert.equal(isNonMutualMentionEligible({ type: "mention" }, notePublic), true);
+  assert.equal(isNonMutualMentionEligible({ type: "reply" }, notePublic), true);
+  assert.equal(isNonMutualMentionEligible({ type: "quote" }, notePublic), false);
+  assert.equal(isNonMutualMentionEligible({ type: "mention" }, { visibility: "home" }), true);
+  assert.equal(isNonMutualMentionEligible({ type: "mention" }, { visibility: "followers" }), false);
+});
+
+test("ALLOW_NON_MUTUAL_MENTIONS forwards other actor without mutual token", async () => {
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    return new Response("ok", { status: 200 });
+  };
+  const env = { ...baseEnv, ALLOW_NON_MUTUAL_MENTIONS: "true" };
+  const res = await post(notePayload({ user: stranger, id: "other-1", type: "reply" }), env);
+  assert.equal(res.status, 200);
+  assert.equal(calls.filter((c) => c.url === env.GROKBOT_WEBHOOK_URL).length, 1);
+  const body = JSON.parse(calls.at(-1).init.body);
+  assert.equal(body.actorRelation, "other");
+  assert.equal(body.isOwner, false);
+  assert.equal(
+    calls.some((c) => String(c.url).includes("/users/relation")),
+    false,
+  );
+});
+
+test("non-mutual quote on public is ignored", async () => {
+  const env = { ...baseEnv, ALLOW_NON_MUTUAL_MENTIONS: "true" };
+  const res = await post(notePayload({ user: stranger, id: "other-q", type: "quote" }), env);
+  assert.deepEqual(await res.json(), { ok: true, ignored: true, reason: "not-owner" });
+  assert.equal(calls.filter((c) => c.url === env.GROKBOT_WEBHOOK_URL).length, 0);
+});
+
+test("other burst rate limit", async () => {
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    return new Response("ok", { status: 200 });
+  };
+  const env = { ...baseEnv, ALLOW_NON_MUTUAL_MENTIONS: "true" };
+  for (let i = 0; i < 5; i++) {
+    const res = await post(notePayload({ user: stranger, id: `burst-${i}` }), env);
+    assert.equal(res.status, 200);
+  }
+  const limited = await post(notePayload({ user: stranger, id: "burst-6" }), env);
+  assert.deepEqual(await limited.json(), { ok: true, ignored: true, reason: "rate-limited" });
+  assert.equal(calls.filter((c) => c.url === env.GROKBOT_WEBHOOK_URL).length, 5);
+});
+
+test("mutual takes precedence over other when both flags set", async () => {
+  const env = {
+    ...baseEnv,
+    ALLOW_MUTUAL_FOLLOWS: "true",
+    ALLOW_NON_MUTUAL_MENTIONS: "true",
+    MISSKEY_TOKEN: "ms-token",
+  };
+  const res = await post(notePayload({ user: stranger, id: "both-1" }), env);
+  assert.equal(res.status, 200);
+  const body = JSON.parse(calls.at(-1).init.body);
+  assert.equal(body.actorRelation, "mutual");
+});
+
+test("checkActorPermission other eligibility", async () => {
+  const cfg = config({ ...baseEnv, ALLOW_NON_MUTUAL_MENTIONS: "true" });
+  const payload = { type: "mention" };
+  const note = { visibility: "public" };
+  const perm = await checkActorPermission(stranger, cfg, { payload, note });
+  assert.equal(perm.allowed, true);
+  assert.equal(perm.actorRelation, "other");
 });
