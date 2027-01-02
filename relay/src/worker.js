@@ -266,13 +266,22 @@ function isLoopbackHost(hostname) {
 
 function parseRawHttpUrl(raw) {
   if (typeof raw !== "string" || !raw) return null;
-  if (/[\u0000-\u001f\u007f\s]/.test(raw) || raw.includes("\\")) return null;
+  if (/[\u0000-\u001f\u007f-\u009f\s]/.test(raw) || raw.includes("\\")) return null;
   if (!/^https?:\/\//i.test(raw)) return null;
   const afterScheme = raw.slice(raw.indexOf("://") + 3);
   const restIdx = afterScheme.search(/[/?#]/);
   const authority = restIdx === -1 ? afterScheme : afterScheme.slice(0, restIdx);
   const rest = restIdx === -1 ? "" : afterScheme.slice(restIdx);
   if (!authority || authority.includes("@")) return null;
+  if (authority.startsWith("[")) {
+    const closeIdx = authority.indexOf("]");
+    if (closeIdx === -1) return null;
+    const afterBracket = authority.slice(closeIdx + 1);
+    if (afterBracket && !/^:\d+$/.test(afterBracket)) return null;
+  } else {
+    const colonIdx = authority.indexOf(":");
+    if (colonIdx !== -1 && !/^\d+$/.test(authority.slice(colonIdx + 1))) return null;
+  }
   let parsed;
   try {
     parsed = new URL(raw);
@@ -282,6 +291,7 @@ function parseRawHttpUrl(raw) {
   if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
     return null;
   }
+  if (parsed.port === "0") return null;
   if (parsed.protocol === "http:" && !isLoopbackHost(parsed.hostname)) {
     return null;
   }
@@ -407,7 +417,9 @@ function bytesEqual(a, b) {
 }
 
 export async function secretMatches(provided, expected) {
-  if (!provided || !expected) return false;
+  if (typeof provided !== "string" || typeof expected !== "string" || !provided || !expected) {
+    return false;
+  }
   const encoder = new TextEncoder();
   const providedHash = await crypto.subtle.digest("SHA-256", encoder.encode(provided));
   const expectedHash = await crypto.subtle.digest("SHA-256", encoder.encode(expected));
@@ -437,15 +449,23 @@ function summarizeFiles(note) {
     }));
 }
 
+function hasNotePoll(note) {
+  return Boolean(note?.poll && typeof note.poll === "object" && !Array.isArray(note.poll));
+}
+
+function hasNonEmptyString(v) {
+  return typeof v === "string" && v.length > 0;
+}
+
 function summarizePoll(note) {
-  if (!note?.poll || typeof note.poll !== "object" || !Array.isArray(note.poll.choices)) {
+  if (!hasNotePoll(note) || !Array.isArray(note.poll.choices)) {
     return null;
   }
   return {
     multiple: note.poll.multiple === true,
     choices: note.poll.choices.map((c) => ({
       text: c?.text ?? "",
-      votes: typeof c?.votes === "number" ? c.votes : 0,
+      votes: Number.isFinite(c?.votes) ? c.votes : 0,
     })),
   };
 }
@@ -464,21 +484,22 @@ function normalizeRenote(renote) {
     text: renote.text ?? null,
     fileCount: noteFileCount(renote),
     files: summarizeFiles(renote),
-    hasPoll: renote.poll != null,
+    hasPoll: hasNotePoll(renote),
     poll: summarizePoll(renote),
   };
 }
 
 export function isNoteHook(payload) {
+  if (!payload || typeof payload !== "object") return false;
   if (NOTE_HOOK_TYPES.has(payload.type)) return true;
   const note = payload.body?.note;
   return (
     payload.type === "renote" &&
-    note?.renoteId != null &&
-    (note.text != null ||
-      note.cw != null ||
-      note.replyId != null ||
-      note.poll != null ||
+    hasNonEmptyString(note?.renoteId) &&
+    (hasNonEmptyString(note.text) ||
+      hasNonEmptyString(note.cw) ||
+      hasNonEmptyString(note.replyId) ||
+      hasNotePoll(note) ||
       noteFileCount(note) > 0)
   );
 }
@@ -503,7 +524,7 @@ export function normalizeNoteEvent(payload, misskeyOrigin, options = {}) {
     cw: note.cw ?? null,
     fileCount: noteFileCount(note),
     files: summarizeFiles(note),
-    hasPoll: note.poll != null,
+    hasPoll: hasNotePoll(note),
     poll: summarizePoll(note),
     renote: normalizeRenote(note.renote),
     url: note.id ? `${base}/notes/${note.id}` : null,
@@ -1414,13 +1435,15 @@ async function misskeyApi(cfg, endpoint, token, params = {}, signal) {
     } catch {}
     throw new Error(`misskey ${endpoint} ${res.status}`);
   }
-  if (res.status === 204) {
+  if (res.status === 204 || res.status === 205) {
     try {
       await res.body?.cancel();
     } catch {}
     return null;
   }
-  return res.json();
+  const text = await res.text();
+  if (!text.trim()) return null;
+  return JSON.parse(text);
 }
 
 async function forwardToGrokBot(cfg, body, timeoutMs = FORWARD_TIMEOUT_MAX_MS) {
@@ -1475,7 +1498,7 @@ async function maybeAck(cfg, noteId, ctx) {
       JSON.stringify({ error: "ack-failed", detail: sanitizeErrorDetail(e, cfgSecrets(cfg)) }),
     );
   });
-  ctx.waitUntil(work);
+  ctx?.waitUntil?.(work);
 }
 
 export function isPublicOrHomeVisibility(note) {
@@ -1488,12 +1511,28 @@ export function isNonMutualMentionEligible(payload, note) {
   return isPublicOrHomeVisibility(note);
 }
 
-export function consumeOtherBurstSlot(userId, now = Date.now()) {
+function pruneOtherBurstWindows(now) {
+  for (const [uid, entry] of otherBurstWindows) {
+    if (now - entry.start >= OTHER_BURST_WINDOW_MS) {
+      otherBurstWindows.delete(uid);
+    }
+  }
+}
+
+function hasOtherBurstSlot(userId, now = Date.now()) {
+  if (typeof userId !== "string" || !userId) return false;
+  pruneOtherBurstWindows(now);
+  const entry = otherBurstWindows.get(userId);
+  return !entry || entry.count < OTHER_BURST_MAX;
+}
+
+function reserveOtherBurstSlot(userId, now = Date.now()) {
   if (typeof userId !== "string" || !userId) {
     return { ok: false, reason: "rate-limited" };
   }
+  pruneOtherBurstWindows(now);
   let entry = otherBurstWindows.get(userId);
-  if (!entry || now - entry.start >= OTHER_BURST_WINDOW_MS) {
+  if (!entry) {
     entry = { start: now, count: 0 };
     otherBurstWindows.set(userId, entry);
   }
@@ -1501,7 +1540,40 @@ export function consumeOtherBurstSlot(userId, now = Date.now()) {
     return { ok: false, reason: "rate-limited" };
   }
   entry.count += 1;
-  return { ok: true };
+  let settled = false;
+  let committed = false;
+  let cancelled = false;
+  function markCancelled() {
+    if (cancelled || committed) return;
+    cancelled = true;
+    if (otherBurstWindows.get(userId) === entry && entry.count > 0) {
+      entry.count -= 1;
+      if (entry.count === 0) {
+        otherBurstWindows.delete(userId);
+      }
+    }
+  }
+  return {
+    ok: true,
+    reservation: {
+      markCancelled,
+      async settle(commit) {
+        if (settled) return false;
+        settled = true;
+        if (commit !== true) {
+          markCancelled();
+          return false;
+        }
+        committed = true;
+        return true;
+      },
+    },
+  };
+}
+
+export function consumeOtherBurstSlot(userId, now = Date.now()) {
+  const slot = reserveOtherBurstSlot(userId, now);
+  return slot.ok ? { ok: true } : slot;
 }
 
 export function resetOtherBurstWindowsForTests() {
@@ -1532,7 +1604,21 @@ async function fetchMutualRelation(user, cfg) {
     );
     return { ok: false, reason: "relation-unavailable", status: 503 };
   }
-  if (relation?.isFollowing === true && relation?.isFollowed === true) {
+  if (
+    !relation ||
+    typeof relation !== "object" ||
+    typeof relation.isFollowing !== "boolean" ||
+    typeof relation.isFollowed !== "boolean"
+  ) {
+    console.warn(
+      JSON.stringify({
+        error: "relation-check-failed",
+        detail: "invalid users/relation response",
+      }),
+    );
+    return { ok: false, reason: "relation-unavailable", status: 503 };
+  }
+  if (relation.isFollowing === true && relation.isFollowed === true) {
     return { ok: true, mutual: true };
   }
   return { ok: true, mutual: false };
@@ -1546,7 +1632,13 @@ export async function checkActorPermission(user, cfg, context = {}) {
 
   if (cfg.allowMutual) {
     const relation = await fetchMutualRelation(user, cfg);
-    if (!relation.ok) return relation;
+    if (!relation.ok) {
+      return {
+        allowed: false,
+        reason: relation.reason,
+        ...(relation.status ? { status: relation.status } : {}),
+      };
+    }
     if (relation.mutual) {
       return { allowed: true, isOwner: false, actorRelation: "mutual" };
     }
@@ -1575,9 +1667,9 @@ export async function authorizeActor(user, cfg, now = Date.now(), context = {}) 
     return { allowed: true, reservation: null };
   }
   if (perm.actorRelation === "other") {
-    const burst = consumeOtherBurstSlot(user.id, now);
+    const burst = reserveOtherBurstSlot(user.id, now);
     if (!burst.ok) return { allowed: false, reason: "rate-limited" };
-    return { allowed: true, reservation: null };
+    return { allowed: true, reservation: burst.reservation };
   }
 
   if (!cfg.rateLimit) {
@@ -1620,7 +1712,12 @@ export async function processNoteEvent(cfg, payload, ctx, startedAt = Date.now()
 
   const note = payload.body?.note;
   const user = note?.user;
-  if (typeof user?.id !== "string" || !user.id || typeof note.id !== "string" || !note.id) {
+  if (
+    typeof user?.id !== "string" ||
+    !user.id.trim() ||
+    typeof note.id !== "string" ||
+    !note.id.trim()
+  ) {
     return ignored("invalid-note");
   }
 
@@ -1648,11 +1745,8 @@ export async function processNoteEvent(cfg, payload, ctx, startedAt = Date.now()
       return ignored(perm.reason);
     }
 
-    if (perm.actorRelation === "other") {
-      const burst = consumeOtherBurstSlot(user.id, Date.now());
-      if (!burst.ok) {
-        return ignored("rate-limited");
-      }
+    if (perm.actorRelation === "other" && !hasOtherBurstSlot(user.id, Date.now())) {
+      return ignored("rate-limited");
     }
 
     const quotaNow = perm.actorRelation === "mutual" && cfg.rateLimit ? Date.now() : 0;
@@ -1684,7 +1778,13 @@ export async function processNoteEvent(cfg, payload, ctx, startedAt = Date.now()
     }
 
     let res = null;
-    if (quotaKey) {
+    if (perm.actorRelation === "other") {
+      const burst = reserveOtherBurstSlot(user.id, Date.now());
+      if (!burst.ok) {
+        return ignored("rate-limited");
+      }
+      reservation = burst.reservation;
+    } else if (quotaKey) {
       const forwardDeadlineAt =
         Math.min(startedAt, noteClaim?.createdAt ?? startedAt) + WEBHOOK_DEADLINE_MS;
       const slot = await reserveDailySlot(
@@ -1838,6 +1938,9 @@ export default {
     try {
       payload = JSON.parse(bodyText);
     } catch {
+      return new Response("invalid json", { status: 400 });
+    }
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
       return new Response("invalid json", { status: 400 });
     }
 
