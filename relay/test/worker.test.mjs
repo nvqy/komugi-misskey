@@ -109,6 +109,12 @@ afterEach(() => {
 const owner = { id: "owner-id", username: "owner_user", host: null, isBot: false };
 const stranger = { id: "alice", username: "alice", host: null, isBot: false };
 
+/** ALLOW_NON_MUTUAL_MENTIONS テスト用（MISSKEY_HOST とローカル host:null を misskey.example.com として許可） */
+const nonMutualOtherEnv = {
+  ALLOW_NON_MUTUAL_MENTIONS: "true",
+  ALLOWED_NON_MUTUAL_HOSTS: "misskey.example.com,remote.example.net",
+};
+
 function notePayload({ type = "mention", user = owner, id = "n1", server = misskey, ...note } = {}) {
   return JSON.stringify({
     server,
@@ -3868,7 +3874,7 @@ test("ALLOW_NON_MUTUAL_MENTIONS forwards other actor without mutual token", asyn
     calls.push({ url: String(url), init });
     return new Response("ok", { status: 200 });
   };
-  const env = { ...baseEnv, ALLOW_NON_MUTUAL_MENTIONS: "true" };
+  const env = { ...baseEnv, ...nonMutualOtherEnv };
   const res = await post(notePayload({ user: stranger, id: "other-1", type: "reply" }), env);
   assert.equal(res.status, 200);
   assert.equal(calls.filter((c) => c.url === env.GROKBOT_WEBHOOK_URL).length, 1);
@@ -3882,7 +3888,7 @@ test("ALLOW_NON_MUTUAL_MENTIONS forwards other actor without mutual token", asyn
 });
 
 test("non-mutual quote on public is ignored", async () => {
-  const env = { ...baseEnv, ALLOW_NON_MUTUAL_MENTIONS: "true" };
+  const env = { ...baseEnv, ...nonMutualOtherEnv };
   const res = await post(notePayload({ user: stranger, id: "other-q", type: "quote" }), env);
   assert.deepEqual(await res.json(), { ok: true, ignored: true, reason: "not-owner" });
   assert.equal(calls.filter((c) => c.url === env.GROKBOT_WEBHOOK_URL).length, 0);
@@ -3893,7 +3899,7 @@ test("other burst rate limit", async () => {
     calls.push({ url: String(url), init });
     return new Response("ok", { status: 200 });
   };
-  const env = { ...baseEnv, ALLOW_NON_MUTUAL_MENTIONS: "true" };
+  const env = { ...baseEnv, ...nonMutualOtherEnv };
   for (let i = 0; i < 5; i++) {
     const res = await post(notePayload({ user: stranger, id: `burst-${i}` }), env);
     assert.equal(res.status, 200);
@@ -3916,11 +3922,55 @@ test("mutual takes precedence over other when both flags set", async () => {
   assert.equal(body.actorRelation, "mutual");
 });
 
-test("checkActorPermission other eligibility", async () => {
-  const cfg = config({ ...baseEnv, ALLOW_NON_MUTUAL_MENTIONS: "true" });
-  const payload = { type: "mention" };
-  const note = { visibility: "public" };
-  const perm = await checkActorPermission(stranger, cfg, { payload, note });
-  assert.equal(perm.allowed, true);
-  assert.equal(perm.actorRelation, "other");
+test("other: local user allowed when MISSKEY_HOST hostname is in ALLOWED_NON_MUTUAL_HOSTS", async () => {
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    return new Response("ok", { status: 200 });
+  };
+  const env = {
+    ...baseEnv,
+    ALLOW_NON_MUTUAL_MENTIONS: "true",
+    ALLOWED_NON_MUTUAL_HOSTS: "  MISSKEY.EXAMPLE.com  ",
+  };
+  const localUser = { id: "local-1", username: "local", host: null, isBot: false };
+  const res = await post(notePayload({ user: localUser, id: "host-local" }), env);
+  assert.equal(res.status, 200);
+  assert.equal(JSON.parse(calls.at(-1).init.body).actorRelation, "other");
+});
+
+test("other: remote user on listed host is forwarded", async () => {
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    return new Response("ok", { status: 200 });
+  };
+  const env = { ...baseEnv, ...nonMutualOtherEnv };
+  const remoteOk = {
+    id: "remote-ok",
+    username: "bob",
+    host: "remote.example.net",
+    isBot: false,
+  };
+  const res = await post(notePayload({ user: remoteOk, id: "host-remote-ok" }), env);
+  assert.equal(res.status, 200);
+  assert.equal(JSON.parse(calls.at(-1).init.body).actorRelation, "other");
+});
+
+test("other: remote user on unlisted host is ignored", async () => {
+  const env = { ...baseEnv, ...nonMutualOtherEnv };
+  const remoteBad = {
+    id: "remote-bad",
+    username: "eve",
+    host: "evil.example.com",
+    isBot: false,
+  };
+  const res = await post(notePayload({ user: remoteBad, id: "host-remote-bad" }), env);
+  assert.deepEqual(await res.json(), { ok: true, ignored: true, reason: "not-owner" });
+  assert.equal(calls.filter((c) => c.url === env.GROKBOT_WEBHOOK_URL).length, 0);
+});
+
+test("other: empty ALLOWED_NON_MUTUAL_HOSTS never forwards", async () => {
+  const env = { ...baseEnv, ALLOW_NON_MUTUAL_MENTIONS: "true" };
+  const res = await post(notePayload({ user: stranger, id: "host-empty-list" }), env);
+  assert.deepEqual(await res.json(), { ok: true, ignored: true, reason: "not-owner" });
+  assert.equal(calls.filter((c) => c.url === env.GROKBOT_WEBHOOK_URL).length, 0);
 });

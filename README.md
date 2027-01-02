@@ -36,7 +36,7 @@ python3 cli/mk.py note "こんにちは" --reply-to <noteId>
 |------|------|
 | デフォルト | **オーナーのみ**（`MISSKEY_OWNER_USER_ID` / `MISSKEY_OWNER_USERNAME`）が Grok Bot を起動 |
 | 相互フォロー | `ALLOW_MUTUAL_FOLLOWS=true` で任意オプトイン（要 `MISSKEY_TOKEN`、KV で日次上限可） |
-| 一般ユーザー | `ALLOW_NON_MUTUAL_MENTIONS=true` で `public` / `home` の **mention・reply のみ** 転送（`actorRelation: other`。`wrangler.toml.example` 既定は `true`、**未設定時は false**）。短時間レート制限は Worker isolate 内メモリ（5 回/60 秒/ユーザー；KV 不要・複数 isolate 間では共有されない） |
+| 一般ユーザー | `ALLOW_NON_MUTUAL_MENTIONS=true` かつ **`ALLOWED_NON_MUTUAL_HOSTS`**（カンマ区切り、例 `misskey.vip,mi.mtomi.uk`）に送り主ホストが含まれるときだけ `public` / `home` の mention・reply を転送（`actorRelation: other`）。ローカルユーザー（`host: null`）は `MISSKEY_HOST` のホスト名として判定。**`ALLOWED_NON_MUTUAL_HOSTS` 未設定/空なら other は転送しない**。短時間レート制限は isolate 内メモリ（5 回/60 秒/ユーザー） |
 | ペルソナ | Routine はリポジトリの [`social/persona.md`](./social/persona.md) を正とする（[`routine/webhook-prompt.md`](./routine/webhook-prompt.md) 参照） |
 | フィルタ | ボット自身・`isBot` アカウントは無視 |
 | 無視時応答 | HTTP 200 `{ ok, ignored, reason }`（Misskey の再送を防ぐ） |
