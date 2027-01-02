@@ -351,6 +351,38 @@ function normalizeUsername(v) {
   return typeof v === "string" ? v.trim().replace(/^@/, "").toLowerCase() : "";
 }
 
+function parseAllowedNonMutualHosts(raw) {
+  if (typeof raw !== "string" || raw.trim() === "") return new Set();
+  const hosts = new Set();
+  for (const part of raw.split(",")) {
+    const h = part.trim().toLowerCase();
+    if (h) hosts.add(h);
+  }
+  return hosts;
+}
+
+export function misskeyLocalHostname(cfg) {
+  try {
+    return new URL(cfg.misskey).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+export function effectiveUserHost(user, cfg) {
+  if (user == null || typeof user !== "object") return "";
+  if (user.host == null) return misskeyLocalHostname(cfg);
+  if (typeof user.host === "string") return user.host.trim().toLowerCase();
+  return "";
+}
+
+export function isUserHostAllowedForOther(user, cfg) {
+  const allowed = cfg.allowedNonMutualHosts;
+  if (!allowed || allowed.size === 0) return false;
+  const host = effectiveUserHost(user, cfg);
+  return host !== "" && allowed.has(host);
+}
+
 export function config(env) {
   const rawGrokbUrl = trimEnvValue(env.GROKBOT_WEBHOOK_URL);
   const rawMisskey = trimEnvValue(env.MISSKEY_HOST) || trimEnvValue(env.MISSKEY_ORIGIN);
@@ -390,6 +422,7 @@ export function config(env) {
     ownerUsername: hasOwnerId ? "" : ownerUsername,
     allowMutual: env.ALLOW_MUTUAL_FOLLOWS === "true",
     allowNonMutualMentions: env.ALLOW_NON_MUTUAL_MENTIONS === "true",
+    allowedNonMutualHosts: parseAllowedNonMutualHosts(trimEnvValue(env.ALLOWED_NON_MUTUAL_HOSTS)),
     allowDm: env.ALLOW_DM === "true",
     misskeyToken,
     enableAck: env.ENABLE_ACK_REACTION === "true",
@@ -1554,6 +1587,8 @@ export async function checkActorPermission(user, cfg, context = {}) {
 
   if (
     cfg.allowNonMutualMentions &&
+    cfg.allowedNonMutualHosts.size > 0 &&
+    isUserHostAllowedForOther(user, cfg) &&
     payload &&
     note &&
     isNonMutualMentionEligible(payload, note)

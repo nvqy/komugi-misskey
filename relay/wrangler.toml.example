@@ -18,6 +18,8 @@ MISSKEY_BOT_USERNAME = "komugi"
 ALLOW_MUTUAL_FOLLOWS = "false"
 # 相互フォロー以外の public/home への mention・reply を転送（Routine では返信のみ。未設定時は false 扱い）
 ALLOW_NON_MUTUAL_MENTIONS = "true"
+# actorRelation=other の送り主ホスト許可（カンマ区切り、大小文字不問）。未設定/空なら other は転送しない
+ALLOWED_NON_MUTUAL_HOSTS = "misskey.vip,mi.mtomi.uk"
 ENABLE_ACK_REACTION = "false"
 
 # Wrangler secrets（コミットしない）:
