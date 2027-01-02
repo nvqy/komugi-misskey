@@ -112,11 +112,12 @@ def _redact_secrets(text):
     if not tok:
         return text
     escaped = json.dumps(tok)[1:-1]
-    candidates = (escaped, tok) if escaped != tok else (tok,)
+    encoded = urllib.parse.quote(tok, safe="")
+    bearer_candidates = tuple(dict.fromkeys((escaped, tok)))
     if len(tok) >= 3:
-        for candidate in candidates:
+        for candidate in sorted({tok, escaped, encoded}, key=len, reverse=True):
             text = text.replace(candidate, "[REDACTED]")
-    for candidate in candidates:
+    for candidate in bearer_candidates:
         text = re.sub(
             r"(?i)(Bearer\s+)" + re.escape(candidate) + r"(?=$|[^A-Za-z0-9_-])",
             r"\1[REDACTED]",
@@ -161,18 +162,22 @@ def _send(req, retries=3):
             if retry:
                 time.sleep(2 ** (i + 1))
                 continue
-            body = raw_body.decode("utf-8", "replace")
+            body = raw_body.decode("utf-8-sig", "replace")
             redacted_body = _redact_secrets(body)
             err_code = None
             try:
                 parsed = json.loads(body)
-                err = parsed.get("error", redacted_body) if isinstance(parsed, dict) else redacted_body[:500]
-                if isinstance(err, dict):
-                    err_code = err.get("code")
+                if isinstance(parsed, dict) and "error" in parsed:
+                    err = parsed["error"]
+                    if isinstance(err, dict):
+                        err_code = err.get("code")
+                    detail = _redact_secrets(json.dumps(err, ensure_ascii=False))[:500]
+                else:
+                    detail = json.dumps(redacted_body[:500], ensure_ascii=False)
             except ValueError:
-                err = redacted_body[:500]
+                detail = json.dumps(redacted_body[:500], ensure_ascii=False)
             raise ApiError(
-                f"HTTP {e.code} {req.full_url}: {json.dumps(err, ensure_ascii=False)}",
+                f"HTTP {e.code} {req.full_url}: {detail}",
                 status=e.code,
                 error_code=err_code,
             )
@@ -203,10 +208,31 @@ READ_ENDPOINTS = {
 }
 
 
-def api(endpoint, params=None, auth=True):
-    endpoint = endpoint.lstrip("/").split("?", 1)[0].rstrip("/")
-    if endpoint in {"notes/local-timeline", "notes/hybrid-timeline", "notes/global-timeline"}:
+REFUSED_TIMELINE_ENDPOINTS = {
+    "notes/local-timeline",
+    "notes/hybrid-timeline",
+    "notes/global-timeline",
+}
+
+
+def _normalize_endpoint(endpoint):
+    if not isinstance(endpoint, str):
+        sys.exit("error: invalid API endpoint")
+    if any(ch.isspace() or ord(ch) < 0x20 or 0x7f <= ord(ch) <= 0x9f or ch in "#\\" for ch in endpoint):
+        sys.exit("error: invalid API endpoint")
+    path = endpoint.split("?", 1)[0].lstrip("/").rstrip("/")
+    if not path:
+        sys.exit("error: invalid API endpoint")
+    segments = path.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        sys.exit("error: invalid API endpoint")
+    if path.lower() in REFUSED_TIMELINE_ENDPOINTS:
         sys.exit("refused: only the home timeline may be read")
+    return path
+
+
+def api(endpoint, params=None, auth=True):
+    endpoint = _normalize_endpoint(endpoint)
     data = dict(params or {})
     headers = {"Content-Type": "application/json", "User-Agent": UA}
     if auth:
@@ -233,10 +259,12 @@ def resolve_user(acct):
     if h:
         parsed = urllib.parse.urlsplit(host())
         local_hosts = {x.lower() for x in (parsed.hostname, parsed.netloc) if x}
-        if parsed.hostname and parsed.port is None:
+        if parsed.hostname:
             host_part = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
-            default_port = 443 if parsed.scheme == "https" else 80
-            local_hosts.add(f"{host_part.lower()}:{default_port}")
+            local_hosts.add(host_part.lower())
+            if parsed.port is None:
+                default_port = 443 if parsed.scheme == "https" else 80
+                local_hosts.add(f"{host_part.lower()}:{default_port}")
         if h.lower() not in local_hosts:
             p["host"] = h
     return api("users/show", p)
@@ -251,10 +279,41 @@ def inline_text(s):
     return text
 
 
+def _fmt_timestamp(value):
+    return inline_text(value[:19]) if isinstance(value, str) else ""
+
+
+def _expect_dict(val, label):
+    if not isinstance(val, dict):
+        raise ApiError(f"invalid response from {label}")
+    return val
+
+
+def _expect_list(val, label):
+    if not isinstance(val, list):
+        raise ApiError(f"invalid response from {label}")
+    return val
+
+
+def _expect_note_list(val, label):
+    items = _expect_list(val, label)
+    if not all(isinstance(n, dict) and isinstance(n.get("id"), str) and n["id"] for n in items):
+        raise ApiError(f"invalid response from {label}")
+    return items
+
+
+def _expect_user_id(user, label="users/show"):
+    user_obj = _expect_dict(user, label)
+    uid = user_obj.get("id")
+    if not isinstance(uid, str) or not uid:
+        raise ApiError(f"invalid response from {label}: missing id")
+    return user_obj, uid
+
+
 def fmt_user_acct(user):
-    if not user:
+    if not isinstance(user, dict) or not user:
         return ""
-    username = inline_text(user.get("username", "?"))
+    username = inline_text(user.get("username") or "?")
     host_val = inline_text(user["host"]) if user.get("host") else ""
     return "@" + username + ("@" + host_val if host_val else "")
 
@@ -364,7 +423,7 @@ def fmt_embedded_note(rn, prefix):
 
 
 def fmt_note(n):
-    acct = fmt_user_acct(n.get("user", {}))
+    acct = fmt_user_acct(n.get("user"))
     rn = n.get("renote")
     has_rn = isinstance(rn, dict)
     has_own = bool((n.get("text") or "") or n.get("cw") or note_file_count(n) > 0 or note_has_poll(n))
@@ -377,7 +436,9 @@ def fmt_note(n):
         if has_rn:
             qt_str = fmt_embedded_note(rn, "QT")
             body = f"{body} | {qt_str}" if body else qt_str
-    return f"{n['id']} {(n.get('createdAt') or '')[:19]} {acct}: {body}"
+    nid = inline_text(n["id"])
+    created = _fmt_timestamp(n.get("createdAt"))
+    return f"{nid} {created} {acct}: {body}"
 
 
 def cap_visibility(requested, parent_visibility):
@@ -456,11 +517,12 @@ def cmd_thread(note_id, raw):
         not isinstance(ancestors, list)
         or not isinstance(replies, list)
         or not isinstance(note, dict)
-        or not note.get("id")
+        or not isinstance(note.get("id"), str)
+        or not note["id"]
     ):
         raise ApiError("invalid thread response")
     items = [*reversed(ancestors), note, *reversed(replies)]
-    if not all(isinstance(n, dict) and n.get("id") for n in items):
+    if not all(isinstance(n, dict) and isinstance(n.get("id"), str) and n["id"] for n in items):
         raise ApiError("invalid thread response")
     lines = []
     seen = set()
@@ -472,7 +534,8 @@ def cmd_thread(note_id, raw):
 
 
 def specified_visible_users(parent):
-    raw_ids = [uid for uid in (parent.get("visibleUserIds") or []) if isinstance(uid, str) and uid]
+    raw_list = parent.get("visibleUserIds")
+    raw_ids = [uid for uid in raw_list if isinstance(uid, str) and uid] if isinstance(raw_list, list) else []
     author = parent.get("user") if isinstance(parent.get("user"), dict) else {}
     aid = author.get("id") or parent.get("userId")
     if isinstance(aid, str) and aid:
@@ -532,6 +595,7 @@ def main():
     if o.cmd == "me":
         res = api("i")
         if not o.raw:
+            res = _expect_dict(res, "i")
             res = {k: res.get(k) for k in ("id", "username", "name", "description", "isBot", "notesCount")}
     elif o.cmd == "note":
         if o.visibility == "specified" and not dm_allowed():
@@ -569,7 +633,7 @@ def main():
                 prm["visibleUserIds"] = specified_visible_users(parent)
             if parent.get("localOnly") is True:
                 prm["localOnly"] = True
-            if o.cw is None and parent.get("cw"):
+            if o.cw is None and isinstance(parent.get("cw"), str) and parent["cw"].strip():
                 prm["cw"] = parent["cw"]
         tok = token()
         if tok in prm["text"] or (isinstance(prm.get("cw"), str) and tok in prm["cw"]):
@@ -594,8 +658,9 @@ def main():
     elif o.cmd == "notifs":
         res = api("i/notifications", {"limit": o.n, "markAsRead": False})
         if not o.raw:
-            for x in res:
-                created = inline_text((x.get("createdAt") or "")[:19])
+            for x in _expect_list(res, "i/notifications"):
+                x = _expect_dict(x, "i/notifications")
+                created = _fmt_timestamp(x.get("createdAt"))
                 ntype = inline_text(x.get("type") or "")
                 reaction = inline_text(x.get("reaction") or "")
                 if reaction:
@@ -610,25 +675,24 @@ def main():
             return
     elif o.cmd == "tl":
         res = api("notes/timeline", {"limit": o.n})
+        if not o.raw:
+            res = _expect_note_list(res, "notes/timeline")
     elif o.cmd == "user":
-        u = resolve_user(o.acct)
-        notes = api("users/notes", {"userId": u["id"], "limit": o.n})
+        u, uid = _expect_user_id(resolve_user(o.acct))
+        notes = api("users/notes", {"userId": uid, "limit": o.n})
         summary = {k: u.get(k) for k in ("id", "username", "host", "name", "followersCount", "notesCount")}
         if o.raw:
             res = {"user": summary, "notes": notes}
         else:
+            notes = _expect_note_list(notes, "users/notes")
             out(summary, False)
             res = notes
-    elif o.cmd == "follow":
+    elif o.cmd in ("follow", "unfollow"):
         if not follow_allowed():
             sys.exit("refused: follow/unfollow disabled; set ALLOW_FOLLOW=true in Vault to allow")
-        uid = resolve_user(o.acct)["id"]
-        res = api("following/create", {"userId": uid}) or {"ok": True, "user": o.acct}
-    elif o.cmd == "unfollow":
-        if not follow_allowed():
-            sys.exit("refused: follow/unfollow disabled; set ALLOW_FOLLOW=true in Vault to allow")
-        uid = resolve_user(o.acct)["id"]
-        res = api("following/delete", {"userId": uid}) or {"ok": True, "user": o.acct}
+        _, uid = _expect_user_id(resolve_user(o.acct))
+        endpoint = "following/create" if o.cmd == "follow" else "following/delete"
+        res = api(endpoint, {"userId": uid}) or {"ok": True, "user": o.acct}
     else:
         p.error(f"unknown command {o.cmd}")
 

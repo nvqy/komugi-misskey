@@ -54,7 +54,7 @@ npx wrangler deploy
 3. `routine/webhook-prompt.md` の本文を Routine プロンプトに貼り付け（Routine 起動時に `social/persona.md` を読むようプロンプトに含まれています）。
 4. リポジトリをボットの作業環境にクローン（または依存パスを設定）。
 
-既存の環境を更新する場合は、更新した Worker（`relay/`）と `cli/mk.py` を先にデプロイしてから、`routine/webhook-prompt.md` を `isOwner: true` 必須版へ切り替えてください。
+既存の環境を更新する場合は、更新した Worker（`relay/`）と `cli/mk.py` を先にデプロイしてから、`routine/webhook-prompt.md` を `actorRelation` 対応版へ切り替えてください。
 
 ## 4. Grok Bot Vault（Shell 用 CLI）
 
